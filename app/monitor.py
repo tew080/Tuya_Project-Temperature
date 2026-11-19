@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import time
 
-from .alerts import process_device, send_connectivity
+#from .alerts import process_device, send_connectivity
+from .alerts import process_device
 from .config import Settings
 from .line_notifier import LineNotifier
 from .models import DeviceState
@@ -62,7 +63,7 @@ def run(settings: Settings) -> None:
                     offline_reminder,
                 )
 
-            send_connectivity(connectivity, notifier, logger)
+            #send_connectivity(connectivity, notifier, logger)
             logger.flush()
             time.sleep(settings.timing.interval)
 

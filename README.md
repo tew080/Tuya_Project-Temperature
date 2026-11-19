@@ -96,7 +96,7 @@ Security: the URL alone does nothing — every request must carry the token (che
 | Tab | Content |
 |---|---|
 | `Readings` | `Timestamp`, `Location`, `Device ID`, `Temperature (°C)`, `Humidity (%)`, `Status` — one row per device every `LOG_INTERVAL`, plus an immediate row whenever the status changes (e.g. `OK` → `TEMP HIGH`). While a device is offline the row has `Status` = `OFFLINE` and **blank** values |
-| `Events` | Alerts, recoveries and connectivity changes (`DEVICE OFFLINE` / `DEVICE ONLINE`) that LINE accepted: `Timestamp`, `Location`, `Device ID`, `Event`, `Temperature`, `Humidity`, `Detail` |
+| `Events` | Alerts, recoveries and connectivity changes (`DEVICE OFFLINE` / `DEVICE ONLINE`): `Timestamp`, `Location`, `Device ID`, `Event`, `Temperature`, `Humidity`, `Detail` |
 | `Report` | Per-location summary (samples, min/max/avg temperature and humidity, alert count, offline events) for a **date-time range** (offline rows are excluded from the statistics): edit `From` (`B1`) and `To` (`B2`); defaults are today 00:00 → now |
 
 Notes:
@@ -117,7 +117,7 @@ Edit the defaults in `app/config.py`:
 | `Thresholds.hum_limit` | 80.0 % | Upper humidity limit |
 | `Timing.interval` | 60 s | Sensor polling interval |
 | `Timing.status_interval` | 120 s | Status report interval (production: `6 * 60 * 60`) |
-| `Timing.offline_confirm_polls` | 2 | Consecutive offline polls before a `DEVICE OFFLINE` alert (avoids flapping alerts) |
+| `Timing.offline_confirm_polls` | 2 | Consecutive offline polls before confirming `DEVICE OFFLINE` state |
 
 ## Behavior
 
@@ -125,8 +125,9 @@ Edit the defaults in `app/config.py`:
 - **Recovery**: sent once when the value returns inside the limit.
 - **Status report**: sent per device every `status_interval`, even when readings are abnormal.
 - **One message per poll (temperature / humidity)**: when a periodic status report is due in the same poll as an alert or recovery, they are sent as a single `TEMPERATURE STATUS REPORT`: the first line is the current state, and each change of that poll is listed below it as `- ...`. Latches advance and the Events log is written only after LINE accepts that message, so a failed push is retried. When no report is due, each change is still sent as its own message.
-- **Offline / online (ON / OFF)**: every poll checks the device's online flag first. When a device is offline the cloud keeps returning its last *cached* values, so they are **never** evaluated, shown or logged. After `offline_confirm_polls` consecutive offline polls the device is reported OFF; when it returns it is reported ON. All ON/OFF changes of one polling cycle, for **all devices**, go out as **one compact `DEVICE STATUS` message** showing only location, device ID and `ON` / `OFF` (red header if any device is OFF, green if all are ON). While a device stays offline it is repeated in that same message every `status_interval`. Temperature/humidity messages still show a **Connection: ONLINE / OFFLINE** row.
+- **Offline / online handling (silent in LINE)**: every poll checks the device's online flag first. When a device is offline the cloud keeps returning its last *cached* values, so they are **never** evaluated, shown or logged. After `offline_confirm_polls` consecutive offline polls the device state transitions to offline (and back to online when reconnected). **No `DEVICE STATUS` (ON/OFF) alerts or periodic offline reminders are pushed to LINE** — connectivity changes are only tracked internally and logged to Google Sheets.
 - **Read order**: each cycle reads the devices that are online (or not polled yet) first and the currently offline ones last, so a slow or offline device never delays the others.
+- **Precautions footer**: every temperature / status-report Flex Message includes a **📋 ข้อควรปฏิบัติ (Precautions)** section at the bottom. The current text is `[DEMO]` placeholder — replace those lines in `line_notifier.py` → `build_flex_message` with the actual procedures for your facility before going live.
 - A state flag changes only after LINE accepts the message (HTTP 200), so a failed push is retried on the next cycle.
 - A failed read on one device does not stop monitoring of the others.
 - Tuya error code `1010` (invalid token) triggers a reconnect and one retry.
@@ -153,3 +154,4 @@ Edit the defaults in `app/config.py`:
 - New notification channel: add a notifier class beside `line_notifier.py` and pass it into `process_device`.
 - New log column: extend the row builders in `apps_script_logger.py` and `sheets_logger.py`, the `SCHEMA` in `apps_script/Code.gs`, and the `Report` formulas if needed.
 - New alert rule: add a latch to `DeviceState` and a block in `alerts.py`.
+- Update precautions text: replace the `[DEMO]` placeholder lines in `build_flex_message` in `line_notifier.py` with the on-call procedures appropriate for each alert condition.

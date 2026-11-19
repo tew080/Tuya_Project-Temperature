@@ -24,9 +24,9 @@ class Thresholds:
 @dataclass(frozen=True)
 class Timing:
     interval: int = 60            # seconds between sensor reads
-    status_interval: int = 5 * 60  # seconds between status reports | production: 6 * 60 * 60
+    #status_interval: int = 5 * 60 * 60  # seconds between status reports | production: 6 * 60 * 60
+    status_interval: int = 2 * 60
     offline_confirm_polls: int = 2  # consecutive offline polls before an OFFLINE alert
-
 
 @dataclass(frozen=True)
 class DataLogConfig:

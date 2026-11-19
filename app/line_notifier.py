@@ -230,7 +230,7 @@ def build_connectivity_flex(rows: Sequence[tuple[str, str, bool]]) -> dict:
             ],
         })
 
-    alt_text = ", ".join(f"{name} {'ON' if online else 'OFF'}" for name, _, online in rows)
+    '''alt_text = ", ".join(f"{name} {'ON' if online else 'OFF'}" for name, _, online in rows)
     return {
         "type": "flex",
         "altText": f"Device status: {alt_text}"[:400],  # LINE limit
@@ -257,7 +257,7 @@ def build_connectivity_flex(rows: Sequence[tuple[str, str, bool]]) -> dict:
                 "contents": items,
             },
         },
-    }
+    }'''
 
 
 class LineNotifier:
