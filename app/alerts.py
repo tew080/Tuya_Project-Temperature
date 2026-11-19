@@ -92,15 +92,8 @@ def process_device(
         _process_offline(device, state, timing, logger, connectivity, offline_reminder)
 
 
-def send_connectivity(
-    changes: list[ConnectivityChange], notifier: LineNotifier, logger: DataLogger
-) -> None:
-    """ONE message for every device that went ON/OFF during the cycle: location, ID, ON/OFF."""
-    if not changes:
-        return
-    rows = [(c.device.name, c.device.id, c.online) for c in changes]
-    if not notifier.send_connectivity(rows):
-        return  # nothing is latched: the same changes are found again next cycle
+def send_connectivity(changes: list[ConnectivityChange], logger: DataLogger) -> None:
+    """Apply ON/OFF changes and log them to Sheets. LINE is silent by design."""
     for change in changes:
         change.apply()
         if change.event:
