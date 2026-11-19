@@ -1,0 +1,11 @@
+.env
+app/__pycache__/__init__.cpython-315.pyc
+app/__pycache__/apps_script_logger.cpython-315.pyc
+app/__pycache__/tuya_client.cpython-315.pyc
+app/__pycache__/models.cpython-315.pyc
+app/__pycache__/alerts.cpython-315.pyc
+app/__pycache__/config.cpython-315.pyc
+app/__pycache__/line_notifier.cpython-315.pyc
+app/__pycache__/data_logger.cpython-315.pyc
+app/__pycache__/monitor.cpython-315.pyc
+app/__pycache__/sheets_logger.cpython-315.pyc
