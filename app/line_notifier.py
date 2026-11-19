@@ -1,0 +1,304 @@
+"""LINE Messaging API: Flex Message builder and push sender."""
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Sequence
+
+import requests
+
+from .models import Device, Reading
+
+LINE_PUSH_URL = "https://api.line.me/v2/bot/message/push"
+REQUEST_TIMEOUT = 15
+
+
+COLOR_ONLINE = "#027A48"
+COLOR_OFFLINE = "#B42318"
+
+
+def build_flex_message(
+    device: Device,
+    title: str,
+    color: str,
+    reading: Reading | None,
+    detail: str,
+    online: bool = True,
+) -> dict:
+    """reading is None for an offline device: values are shown as '--'."""
+    temperature_text = f"{reading.temperature:.1f} °C" if reading else "-- °C"
+    humidity_text = f"{reading.humidity:.1f} %" if reading else "-- %"
+    value_color = "#101828" if reading else "#98A2B3"
+    return {
+        "type": "flex",
+        "altText": f"{device.name}: {title}",
+        "contents": {
+            "type": "bubble",
+            "size": "giga",
+            "header": {
+                "type": "box",
+                "layout": "vertical",
+                "backgroundColor": color,
+                "paddingAll": "15px",
+                "contents": [{
+                    "type": "text",
+                    "text": title,
+                    "weight": "bold",
+                    "size": "lg",
+                    "color": "#FFFFFF",
+                    "wrap": True,
+                }],
+            },
+            "body": {
+                "type": "box",
+                "layout": "vertical",
+                "spacing": "md",
+                "paddingAll": "18px",
+                "contents": [
+                    {
+                        "type": "text",
+                        "text": "T307 ENVIRONMENT MONITORING",
+                        "size": "xs",
+                        "color": "#667085",
+                        "weight": "bold",
+                        "wrap": True,
+                    },
+                    {
+                        "type": "text",
+                        "text": f"Location: {device.name}",
+                        "size": "30px",
+                        "color": "#0964e8",
+                        "weight": "bold",
+                        "wrap": True,
+                    },
+                    {
+                        "type": "text",
+                        "text": f"Device ID: {device.id}",
+                        "size": "xs",
+                        "color": "#667085",
+                        "wrap": True,
+                    },
+                    {
+                        "type": "text",
+                        "text": temperature_text,
+                        "size": "3xl",
+                        "weight": "bold",
+                        "color": value_color,
+                    },
+                    {
+                        "type": "box",
+                        "layout": "baseline",
+                        "spacing": "sm",
+                        "contents": [
+                            {
+                                "type": "text",
+                                "text": "Humidity",
+                                "size": "sm",
+                                "color": "#667085",
+                                "flex": 2,
+                            },
+                            {
+                                "type": "text",
+                                "text": humidity_text,
+                                "size": "sm",
+                                "weight": "bold",
+                                "color": value_color,
+                                "flex": 3,
+                            },
+                        ],
+                    },
+                    {
+                        "type": "box",
+                        "layout": "baseline",
+                        "spacing": "sm",
+                        "contents": [
+                            {
+                                "type": "text",
+                                "text": "Connection",
+                                "size": "sm",
+                                "color": "#667085",
+                                "flex": 2,
+                            },
+                            {
+                                "type": "text",
+                                "text": "ONLINE" if online else "OFFLINE",
+                                "size": "sm",
+                                "weight": "bold",
+                                "color": COLOR_ONLINE if online else COLOR_OFFLINE,
+                                "flex": 3,
+                            },
+                        ],
+                    },
+                    {"type": "separator", "margin": "md"},
+                    {
+                        "type": "text",
+                        "text": detail,
+                        "size": "sm",
+                        "color": "#344054",
+                        "wrap": True,
+                    },
+                    {
+                        "type": "text",
+                        "text": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                        "size": "xs",
+                        "color": "#98A2B3",
+                        "margin": "md",
+                    },
+                    {"type": "separator", "margin": "md"},
+                    {
+                        "type": "text",
+                        "text": "📋 ข้อควรปฏิบัติ",
+                        "size": "sm",
+                        "weight": "bold",
+                        "color": "#344054",
+                        "margin": "md",
+                    },
+                    {
+                        "type": "text",
+                        "text": (
+                            "• [DEMO] ตรวจสอบและปรับอุณหภูมิให้อยู่ในช่วงที่กำหนด\n"
+                            "• [DEMO] แจ้งเจ้าหน้าที่ทันทีหากพบค่าผิดปกติต่อเนื่อง\n"
+                            "• [DEMO] บันทึกเหตุการณ์และดำเนินการตามขั้นตอนที่กำหนด"
+                        ),
+                        "size": "xs",
+                        "color": "#667085",
+                        "wrap": True,
+                        "margin": "sm",
+                    },
+                ],
+            },
+            "footer": {
+                "type": "box",
+                "layout": "vertical",
+                "paddingAll": "12px",
+                "contents": [{
+                    "type": "text",
+                    "text": "Tuya T307 Monitoring System",
+                    "size": "xs",
+                    "color": "#667085",
+                    "align": "center",
+                }],
+            },
+        },
+    }
+
+
+def build_connectivity_flex(rows: Sequence[tuple[str, str, bool]]) -> dict:
+    """One compact message for any number of devices: location, ID, ON/OFF only."""
+    header_color = COLOR_OFFLINE if any(not online for _, _, online in rows) else COLOR_ONLINE
+
+    items: list[dict] = []
+    for index, (name, device_id, online) in enumerate(rows):
+        if index:
+            items.append({"type": "separator", "margin": "md"})
+        items.append({
+            "type": "box",
+            "layout": "vertical",
+            "spacing": "xs",
+            "margin": "md" if index else "none",
+            "contents": [
+                {
+                    "type": "box",
+                    "layout": "baseline",
+                    "contents": [
+                        {
+                            "type": "text",
+                            "text": name,
+                            "weight": "bold",
+                            "size": "lg",
+                            "color": "#0964e8",
+                            "wrap": True,
+                            "flex": 5,
+                        },
+                        {
+                            "type": "text",
+                            "text": "ON" if online else "OFF",
+                            "weight": "bold",
+                            "size": "lg",
+                            "align": "end",
+                            "color": COLOR_ONLINE if online else COLOR_OFFLINE,
+                            "flex": 2,
+                        },
+                    ],
+                },
+                {
+                    "type": "text",
+                    "text": f"ID: {device_id}",
+                    "size": "xs",
+                    "color": "#667085",
+                    "wrap": True,
+                },
+            ],
+        })
+
+    alt_text = ", ".join(f"{name} {'ON' if online else 'OFF'}" for name, _, online in rows)
+    return {
+        "type": "flex",
+        "altText": f"Device status: {alt_text}"[:400],  # LINE limit
+        "contents": {
+            "type": "bubble",
+            "size": "giga",
+            "header": {
+                "type": "box",
+                "layout": "vertical",
+                "backgroundColor": header_color,
+                "paddingAll": "15px",
+                "contents": [{
+                    "type": "text",
+                    "text": "DEVICE STATUS ON/OFF",
+                    "weight": "bold",
+                    "size": "lg",
+                    "color": "#FFFFFF",
+                }],
+            },
+            "body": {
+                "type": "box",
+                "layout": "vertical",
+                "paddingAll": "18px",
+                "contents": items,
+            },
+        },
+    }
+
+
+class LineNotifier:
+    def __init__(self, token: str, group_id: str) -> None:
+        self._group_id = group_id
+        self._session = requests.Session()
+        self._session.headers.update({
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {token}",
+        })
+
+    def send_flex(
+        self,
+        device: Device,
+        title: str,
+        color: str,
+        reading: Reading | None,
+        detail: str,
+        online: bool = True,
+    ) -> bool:
+        """Push a Flex Message. Return True only when LINE accepts it."""
+        return self._push(
+            build_flex_message(device, title, color, reading, detail, online),
+            f"{device.name} | {title}",
+        )
+
+    def _push(self, message: dict, label: str) -> bool:
+        payload = {"to": self._group_id, "messages": [message]}
+        try:
+            response = self._session.post(
+                LINE_PUSH_URL, json=payload, timeout=REQUEST_TIMEOUT
+            )
+            if response.status_code != 200:
+                print(f"LINE Error [{label}]:", response.status_code, response.text)
+                return False
+            print(f"LINE notification sent: {label}")
+            return True
+        except requests.RequestException as error:
+            print(f"LINE Connection Error [{label}]:", error)
+            return False
+
+    def send_connectivity(self, rows: Sequence[tuple[str, str, bool]]) -> bool:
+        """Push ONE message for all devices that changed ON/OFF. Rows: (location, ID, online)."""
+        return self._push(build_connectivity_flex(rows), "Device status")

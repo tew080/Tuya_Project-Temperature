@@ -1,0 +1,165 @@
+"""Environment loading, validation, thresholds and timing."""
+from __future__ import annotations
+
+import os
+import re
+from dataclasses import dataclass
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+from .models import Device
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+MAX_DEVICES = 10
+
+
+@dataclass(frozen=True)
+class Thresholds:
+    temp_min: float = 2.0     # °C, lowest acceptable temperature
+    temp_max: float = 8.0     # °C, highest acceptable temperature
+    hum_limit: float = 80.0   # %RH, highest acceptable humidity
+
+
+@dataclass(frozen=True)
+class Timing:
+    interval: int = 60            # seconds between sensor reads
+    status_interval: int = 5 * 60  # seconds between status reports | production: 6 * 60 * 60
+    offline_confirm_polls: int = 2  # consecutive offline polls before an OFFLINE alert
+
+
+@dataclass(frozen=True)
+class DataLogConfig:
+    backend: str                       # "apps_script" | "service_account"
+    log_interval: int = 300            # seconds between routine reading rows per device
+    apps_script_url: str | None = None
+    apps_script_token: str | None = None
+    sheet_id: str | None = None
+    credentials_file: Path | None = None
+
+
+@dataclass(frozen=True)
+class Settings:
+    tuya_access_id: str
+    tuya_access_secret: str
+    tuya_api_endpoint: str
+    line_token: str
+    line_group_id: str
+    devices: tuple[Device, ...]
+    thresholds: Thresholds = Thresholds()
+    timing: Timing = Timing()
+    datalog: DataLogConfig | None = None
+
+
+def load_devices() -> tuple[Device, ...]:
+    """Load up to MAX_DEVICES devices; keeps compatibility with the legacy .env keys."""
+    devices: list[Device] = []
+    seen_ids: set[str] = set()
+
+    for number in range(1, MAX_DEVICES + 1):
+        if number == 1:
+            device_id = os.getenv("TUYA_DEVICE_ID_1") or os.getenv("TUYA_DEVICE_ID")
+            name = (
+                os.getenv("TUYA_DEVICE_NAME_1")
+                or os.getenv("TUYA_DEVICE_NAME")
+                or os.getenv("LOCATION_NAME")
+                or "T307 Device 1"
+            )
+        else:
+            device_id = os.getenv(f"TUYA_DEVICE_ID_{number}")
+            name = os.getenv(f"TUYA_DEVICE_NAME_{number}") or f"T307 Device {number}"
+
+        if not device_id or not device_id.strip():
+            continue
+
+        device_id = device_id.strip()
+        if device_id in seen_ids:
+            raise ValueError(f"Duplicate Tuya Device ID found for device {number}")
+
+        seen_ids.add(device_id)
+        devices.append(Device(id=device_id, name=name.strip()))
+
+    if not devices:
+        raise ValueError(
+            "No Tuya devices configured. Set TUYA_DEVICE_ID (or TUYA_DEVICE_ID_1) "
+            f"and optionally TUYA_DEVICE_ID_2 through TUYA_DEVICE_ID_{MAX_DEVICES} in .env."
+        )
+    return tuple(devices)
+
+
+def _load_log_interval() -> int:
+    raw = (os.getenv("LOG_INTERVAL") or "300").strip()
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(f"LOG_INTERVAL must be an integer (seconds), got: {raw!r}")
+    if value <= 0:
+        raise ValueError("LOG_INTERVAL must be greater than 0")
+    return value
+
+
+def load_datalog_config() -> DataLogConfig | None:
+    """Data logging is optional. Apps Script takes precedence over a service account."""
+    script_url = (os.getenv("GOOGLE_APPS_SCRIPT_URL") or "").strip()
+    sheet_raw = (os.getenv("GOOGLE_SHEET_ID") or "").strip()
+
+    if script_url:
+        if not script_url.startswith("https://script.google.com/"):
+            raise ValueError(
+                "GOOGLE_APPS_SCRIPT_URL must be the Web App URL "
+                "(https://script.google.com/macros/s/.../exec)"
+            )
+        token = (os.getenv("GOOGLE_APPS_SCRIPT_TOKEN") or "").strip()
+        if not token:
+            raise ValueError("GOOGLE_APPS_SCRIPT_TOKEN is required with GOOGLE_APPS_SCRIPT_URL")
+        return DataLogConfig(
+            backend="apps_script",
+            log_interval=_load_log_interval(),
+            apps_script_url=script_url,
+            apps_script_token=token,
+        )
+
+    if sheet_raw:
+        match = re.search(r"/d/([A-Za-z0-9_-]+)", sheet_raw)  # accept a full sheet URL too
+        credentials = Path(
+            os.getenv("GOOGLE_SERVICE_ACCOUNT_FILE") or "credentials/service_account.json"
+        ).expanduser()
+        if not credentials.is_absolute():
+            credentials = ROOT_DIR / credentials
+        if not credentials.is_file():
+            raise ValueError(f"Google service account file not found: {credentials}")
+        return DataLogConfig(
+            backend="service_account",
+            log_interval=_load_log_interval(),
+            sheet_id=match.group(1) if match else sheet_raw,
+            credentials_file=credentials,
+        )
+
+    return None
+
+
+def load_settings() -> Settings:
+    """Load .env (project root first, then default lookup) and validate required keys."""
+    load_dotenv(ROOT_DIR / ".env")
+    load_dotenv()  # does not override values already set
+
+    required = {
+        "TUYA_ACCESS_ID": os.getenv("TUYA_ACCESS_ID"),
+        "TUYA_ACCESS_SECRET": os.getenv("TUYA_ACCESS_SECRET"),
+        "TUYA_API_ENDPOINT": os.getenv("TUYA_API_ENDPOINT"),
+        "LINE_CHANNEL_ACCESS_TOKEN": os.getenv("LINE_CHANNEL_ACCESS_TOKEN"),
+        "LINE_GROUP_ID": os.getenv("LINE_GROUP_ID"),
+    }
+    missing = [key for key, value in required.items() if not value]
+    if missing:
+        raise ValueError("Missing .env settings: " + ", ".join(missing))
+
+    return Settings(
+        tuya_access_id=required["TUYA_ACCESS_ID"],
+        tuya_access_secret=required["TUYA_ACCESS_SECRET"],
+        tuya_api_endpoint=required["TUYA_API_ENDPOINT"],
+        line_token=required["LINE_CHANNEL_ACCESS_TOKEN"],
+        line_group_id=required["LINE_GROUP_ID"],
+        devices=load_devices(),
+        datalog=load_datalog_config(),
+    )
