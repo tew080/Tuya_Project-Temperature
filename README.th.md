@@ -1,4 +1,4 @@
-# Tuya T307 Monitor → LINE
+# Tuya T307 Monitor → LINE / Telegram
 
 โปรแกรมอ่านค่าอุณหภูมิ/ความชื้นจากเซ็นเซอร์ Tuya T307 ผ่าน Tuya Cloud
 แล้วส่งแจ้งเตือนผิดปกติ แจ้งเตือนกลับสู่ปกติ และรายงานสถานะตามรอบ
@@ -28,6 +28,8 @@ tuya_monitor/
     ├── models.py        # Device, Reading, DeviceState
     ├── tuya_client.py   # เชื่อมต่อ Tuya Cloud + read_sensor (รีเฟรช token เมื่อได้ code 1010)
     ├── line_notifier.py # สร้าง Flex Message + ส่ง LINE push
+    ├── telegram_notifier.py # สร้างข้อความเนื้อหาเดียวกันเป็น HTML + ส่ง Telegram sendMessage
+    ├── notifier.py      # Notifier interface + MultiNotifier (ส่งทุกช่องทางพร้อมกัน)
     ├── alerts.py        # ตรรกะแจ้งเตือน/กลับสู่ปกติ + รายงานสถานะตามรอบ
     ├── data_logger.py   # buffer, จำกัดความถี่, retry, ชุดข้อมูลแบบไม่ซ้ำ (ใช้ร่วม)
     ├── apps_script_logger.py # แบบ A: Apps Script Web App
@@ -57,8 +59,15 @@ python main.py
 | `TUYA_ACCESS_ID` | ✅ | Access ID จาก Tuya IoT Platform |
 | `TUYA_ACCESS_SECRET` | ✅ | Access Secret จาก Tuya IoT Platform |
 | `TUYA_API_ENDPOINT` | ✅ | เช่น `https://openapi.tuyaus.com` (เลือกตาม data center ของโปรเจกต์) |
-| `LINE_CHANNEL_ACCESS_TOKEN` | ✅ | Channel Access Token ของ LINE Bot |
-| `LINE_GROUP_ID` | ✅ | Group ID ของกลุ่ม LINE ปลายทาง |
+| `LINE_CHANNEL_ACCESS_TOKEN` | ⚠️ | Channel Access Token ของ LINE Bot (ตั้งคู่กับ `LINE_GROUP_ID`) |
+| `LINE_GROUP_ID` | ⚠️ | Group ID ของกลุ่ม LINE ปลายทาง |
+| `TELEGRAM_BOT_TOKEN` | ⚠️ | Bot token จาก @BotFather (ตั้งคู่กับ `TELEGRAM_CHAT_ID`) |
+| `TELEGRAM_CHAT_ID` | ⚠️ | ID ของแชท/กลุ่ม/ช่องปลายทาง (กลุ่มเป็นเลขติดลบ เช่น `-1001234567890`) หรือ `@channelname` |
+| `TELEGRAM_MESSAGE_THREAD_ID` | – | ไม่บังคับ: ID ของหัวข้อ (Topic) เมื่อปลายทางเป็นกลุ่มแบบ Forum |
+
+⚠️ ต้องตั้งค่าอย่างน้อย 1 ช่องทางให้ครบ (LINE และ/หรือ Telegram) เปิดพร้อมกันได้ ถ้าตั้งค่าช่องทางใดไม่ครบคู่จะเกิด error
+
+**ตั้งค่า Telegram:** สร้างบอทด้วย @BotFather เพิ่มบอทเข้ากลุ่ม (และอนุญาตให้ส่งข้อความ) พิมพ์ข้อความอะไรก็ได้ในกลุ่ม แล้วเปิด `https://api.telegram.org/bot<TOKEN>/getUpdates` เพื่ออ่านค่า `chat.id`
 | `TUYA_DEVICE_ID_1` … `_10` | อย่างน้อย 1 ตัว | Device ID ของอุปกรณ์ (ใช้ `TUYA_DEVICE_ID` แบบเดิมสำหรับตัวที่ 1 ได้) |
 | `TUYA_DEVICE_NAME_1` … `_10` | ไม่บังคับ | ชื่อที่แสดง / สถานที่ (ตัวที่ 1 รองรับ `TUYA_DEVICE_NAME` / `LOCATION_NAME` ด้วย) |
 | `GOOGLE_APPS_SCRIPT_URL` | ไม่บังคับ | Apps Script Web App URL (วิธี A) ใส่แล้วเปิดการบันทึก |
@@ -129,7 +138,7 @@ python main.py
 - **การจัดการออฟไลน์ / ออนไลน์ (ไม่ส่งแจ้งเตือนเข้า LINE)**: ทุกรอบจะตรวจสถานะออนไลน์ของอุปกรณ์ก่อน เมื่ออุปกรณ์ออฟไลน์ Cloud จะยังคืนค่า **ที่แคชไว้ล่าสุด** ระบบจึง **ไม่นำมาประเมิน แสดง หรือบันทึก** เมื่อออฟไลน์ติดกันครบ `offline_confirm_polls` รอบ ระบบจะเปลี่ยนสถานะภายในเป็นออฟไลน์ (และกลับเป็นออนไลน์เมื่อเชื่อมต่อใหม่) **โดยไม่มีการส่งข้อความแจ้งเตือน `DEVICE STATUS` (ON/OFF) หรือข้อความเตือนออฟไลน์ซ้ำตามรอบเข้า LINE** — การเปลี่ยนสถานะการเชื่อมต่อจะบันทึกเฉพาะลง Google Sheets เท่านั้น
 - **ลำดับการอ่าน**: แต่ละรอบจะอ่านอุปกรณ์ที่ออนไลน์อยู่ (หรือยังไม่เคยอ่าน) ก่อน และอ่านตัวที่ออฟไลน์อยู่ท้ายสุด ตัวที่ช้าหรือออฟไลน์จึงไม่หน่วงตัวอื่น
 - **ส่วนข้อควรปฏิบัติ**: Flex Message ทุกประเภท (แจ้งเตือนและรายงานสถานะอุณหภูมิ) มีส่วน **📋 ข้อควรปฏิบัติ** ต่อท้าย ปัจจุบันเป็นข้อความ `[DEMO]` placeholder — เปลี่ยนบรรทัดเหล่านั้นใน `line_notifier.py` → `build_flex_message` เป็นขั้นตอนจริงของสถานที่ก่อนใช้งานจริง
-- สถานะแจ้งเตือนจะเปลี่ยนก็ต่อเมื่อ LINE ตอบรับสำเร็จ (HTTP 200) หากส่งไม่สำเร็จจะลองใหม่ในรอบถัดไป
+- สถานะแจ้งเตือนจะเปลี่ยนก็ต่อเมื่ออย่างน้อย 1 ช่องทางที่เปิดใช้งานตอบรับสำเร็จ (LINE HTTP 200 / Telegram `ok: true`) หากส่งไม่สำเร็จจะลองใหม่ในรอบถัดไป Telegram ได้รับข้อความชุดเดียวกับ LINE ทุกประการ (การเปลี่ยนสถานะการเชื่อมต่อไม่ส่งทั้งสองช่องทาง)
 - อุปกรณ์ตัวใดอ่านค่าไม่ได้ จะไม่กระทบการตรวจสอบตัวอื่น
 - เมื่อ Tuya ตอบ code `1010` (token ไม่ถูกต้อง) ระบบจะเชื่อมต่อใหม่และลองอ่านซ้ำ 1 ครั้ง
 - ข้อผิดพลาดของการบันทึก (Apps Script / Sheets) ไม่ขัดจังหวะการตรวจสอบ (ดูด้านบน)
@@ -142,6 +151,8 @@ python main.py
 |---|---|
 | `Configuration error: Missing .env settings` | กรอกค่าที่จำเป็นใน `.env` ให้ครบ |
 | `Tuya API Error` | Access ID/Secret, endpoint ตรงกับภูมิภาค, อุปกรณ์ผูกกับโปรเจกต์ Cloud แล้ว |
+| `Telegram Error ... 401` | Bot token ไม่ถูกต้อง |
+| `Telegram Error ... 400/403` | Chat ID ผิด หรือบอทไม่ได้อยู่ในแชท/ไม่มีสิทธิ์ส่งข้อความ |
 | `LINE Error ... 401/403` | Channel Access Token ถูกต้อง และบอทอยู่ในกลุ่มแล้ว |
 | `Apps Script ... unauthorized` | `GOOGLE_APPS_SCRIPT_TOKEN` ต้องตรงกับ Script property `API_TOKEN` |
 | `Response is not JSON` | Deploy Web App ใหม่: Execute as **Me**, สิทธิ์เข้าถึง **Anyone** และใช้ URL ที่ลงท้าย `/exec` |

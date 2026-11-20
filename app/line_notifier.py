@@ -15,6 +15,16 @@ REQUEST_TIMEOUT = 15
 COLOR_ONLINE = "#027A48"
 COLOR_OFFLINE = "#B42318"
 
+# Message text shared with the Telegram notifier so both channels stay identical.
+BRAND_HEADER = "T307 ENVIRONMENT MONITORING"
+PRECAUTIONS_TITLE = "📋 ข้อควรปฏิบัติ"
+PRECAUTION_LINES = (
+    "• [DEMO] ตรวจสอบและปรับอุณหภูมิให้อยู่ในช่วงที่กำหนด",
+    "• [DEMO] แจ้งเจ้าหน้าที่ทันทีหากพบค่าผิดปกติต่อเนื่อง",
+    "• [DEMO] บันทึกเหตุการณ์และดำเนินการตามขั้นตอนที่กำหนด",
+)
+FOOTER_TEXT = "Tuya T307 Monitoring System"
+
 
 def build_flex_message(
     device: Device,
@@ -56,7 +66,7 @@ def build_flex_message(
                 "contents": [
                     {
                         "type": "text",
-                        "text": "T307 ENVIRONMENT MONITORING",
+                        "text": BRAND_HEADER,
                         "size": "xs",
                         "color": "#667085",
                         "weight": "bold",
@@ -146,7 +156,7 @@ def build_flex_message(
                     {"type": "separator", "margin": "md"},
                     {
                         "type": "text",
-                        "text": "📋 ข้อควรปฏิบัติ",
+                        "text": PRECAUTIONS_TITLE,
                         "size": "sm",
                         "weight": "bold",
                         "color": "#344054",
@@ -154,11 +164,7 @@ def build_flex_message(
                     },
                     {
                         "type": "text",
-                        "text": (
-                            "• [DEMO] ตรวจสอบและปรับอุณหภูมิให้อยู่ในช่วงที่กำหนด\n"
-                            "• [DEMO] แจ้งเจ้าหน้าที่ทันทีหากพบค่าผิดปกติต่อเนื่อง\n"
-                            "• [DEMO] บันทึกเหตุการณ์และดำเนินการตามขั้นตอนที่กำหนด"
-                        ),
+                        "text": "\n".join(PRECAUTION_LINES),
                         "size": "xs",
                         "color": "#667085",
                         "wrap": True,
@@ -172,7 +178,7 @@ def build_flex_message(
                 "paddingAll": "12px",
                 "contents": [{
                     "type": "text",
-                    "text": "Tuya T307 Monitoring System",
+                    "text": FOOTER_TEXT,
                     "size": "xs",
                     "color": "#667085",
                     "align": "center",

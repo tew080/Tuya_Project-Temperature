@@ -43,12 +43,15 @@ class Settings:
     tuya_access_id: str
     tuya_access_secret: str
     tuya_api_endpoint: str
-    line_token: str
-    line_group_id: str
+    line_token: str | None
+    line_group_id: str | None
     devices: tuple[Device, ...]
     thresholds: Thresholds = Thresholds()
     timing: Timing = Timing()
     datalog: DataLogConfig | None = None
+    telegram_token: str | None = None
+    telegram_chat_id: str | None = None
+    telegram_thread_id: int | None = None
 
 
 def load_devices() -> tuple[Device, ...]:
@@ -138,6 +141,35 @@ def load_datalog_config() -> DataLogConfig | None:
     return None
 
 
+def _env(key: str) -> str | None:
+    value = (os.getenv(key) or "").strip()
+    return value or None
+
+
+def _require_pair(first: str, second: str, label: str) -> tuple[str, str] | None:
+    """Both keys set -> channel enabled; neither -> disabled; one of them -> error."""
+    a, b = _env(first), _env(second)
+    if a and b:
+        return a, b
+    if a or b:
+        missing = second if a else first
+        raise ValueError(f"Missing .env settings for {label}: {missing}")
+    return None
+
+
+def _load_thread_id() -> int | None:
+    raw = _env("TELEGRAM_MESSAGE_THREAD_ID")
+    if raw is None:
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(f"TELEGRAM_MESSAGE_THREAD_ID must be an integer, got: {raw!r}")
+    if value <= 0:
+        raise ValueError("TELEGRAM_MESSAGE_THREAD_ID must be greater than 0")
+    return value
+
+
 def load_settings() -> Settings:
     """Load .env (project root first, then default lookup) and validate required keys."""
     load_dotenv(ROOT_DIR / ".env")
@@ -147,19 +179,28 @@ def load_settings() -> Settings:
         "TUYA_ACCESS_ID": os.getenv("TUYA_ACCESS_ID"),
         "TUYA_ACCESS_SECRET": os.getenv("TUYA_ACCESS_SECRET"),
         "TUYA_API_ENDPOINT": os.getenv("TUYA_API_ENDPOINT"),
-        "LINE_CHANNEL_ACCESS_TOKEN": os.getenv("LINE_CHANNEL_ACCESS_TOKEN"),
-        "LINE_GROUP_ID": os.getenv("LINE_GROUP_ID"),
     }
     missing = [key for key, value in required.items() if not value]
     if missing:
         raise ValueError("Missing .env settings: " + ", ".join(missing))
 
+    line = _require_pair("LINE_CHANNEL_ACCESS_TOKEN", "LINE_GROUP_ID", "LINE")
+    telegram = _require_pair("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "Telegram")
+    if line is None and telegram is None:
+        raise ValueError(
+            "No notification channel configured. Set LINE_CHANNEL_ACCESS_TOKEN + "
+            "LINE_GROUP_ID and/or TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID in .env."
+        )
+
     return Settings(
         tuya_access_id=required["TUYA_ACCESS_ID"],
         tuya_access_secret=required["TUYA_ACCESS_SECRET"],
         tuya_api_endpoint=required["TUYA_API_ENDPOINT"],
-        line_token=required["LINE_CHANNEL_ACCESS_TOKEN"],
-        line_group_id=required["LINE_GROUP_ID"],
+        line_token=line[0] if line else None,
+        line_group_id=line[1] if line else None,
         devices=load_devices(),
         datalog=load_datalog_config(),
+        telegram_token=telegram[0] if telegram else None,
+        telegram_chat_id=telegram[1] if telegram else None,
+        telegram_thread_id=_load_thread_id(),
     )

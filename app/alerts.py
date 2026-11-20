@@ -8,7 +8,7 @@ from typing import Callable
 
 from .config import Thresholds, Timing
 from .data_logger import DataLogger
-from .line_notifier import LineNotifier
+from .notifier import Notifier
 from .models import Device, DeviceSnapshot, DeviceState, Reading
 
 COLOR_LOW = "#175CD3"
@@ -61,7 +61,7 @@ def process_device(
     device: Device,
     state: DeviceState,
     snapshot: DeviceSnapshot,
-    notifier: LineNotifier,
+    notifier: Notifier,
     limits: Thresholds,
     timing: Timing,
     logger: DataLogger,

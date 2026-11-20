@@ -1,7 +1,8 @@
-# Tuya T307 Monitor → LINE
+# Tuya T307 Monitor → LINE / Telegram
 
 Polls Tuya T307 temperature/humidity sensors through Tuya Cloud, pushes
-alerts, recovery notices and periodic status reports to a LINE group as Flex Messages,
+alerts, recovery notices and periodic status reports to a LINE group (Flex Messages)
+and/or a Telegram chat (same content and layout),
 and logs every reading (date/time, location, values, status) to Google Sheets.
 Supports up to 10 devices, each with independent alert state.
 
@@ -27,6 +28,8 @@ tuya_monitor/
     ├── models.py        # Device, Reading, DeviceState
     ├── tuya_client.py   # Tuya Cloud connect + read_sensor (token refresh on code 1010)
     ├── line_notifier.py # Flex Message builder + LINE push
+    ├── telegram_notifier.py # Same message as HTML text + Telegram sendMessage
+    ├── notifier.py      # Notifier interface + MultiNotifier (fan-out to all channels)
     ├── alerts.py        # Alert/recovery logic + periodic status report
     ├── data_logger.py   # Buffering, throttling, retry, idempotent batches (shared)
     ├── apps_script_logger.py # Backend A: Apps Script Web App
@@ -56,8 +59,15 @@ Stop with `Ctrl+C`.
 | `TUYA_ACCESS_ID` | ✅ | Access ID from Tuya IoT Platform |
 | `TUYA_ACCESS_SECRET` | ✅ | Access Secret from Tuya IoT Platform |
 | `TUYA_API_ENDPOINT` | ✅ | e.g. `https://openapi.tuyaus.com` (use the data center of your project) |
-| `LINE_CHANNEL_ACCESS_TOKEN` | ✅ | LINE Bot channel access token |
-| `LINE_GROUP_ID` | ✅ | Target LINE group ID |
+| `LINE_CHANNEL_ACCESS_TOKEN` | ⚠️ | LINE Bot channel access token (set together with `LINE_GROUP_ID`) |
+| `LINE_GROUP_ID` | ⚠️ | Target LINE group ID |
+| `TELEGRAM_BOT_TOKEN` | ⚠️ | Bot token from @BotFather (set together with `TELEGRAM_CHAT_ID`) |
+| `TELEGRAM_CHAT_ID` | ⚠️ | Target chat/group/channel ID (groups are negative, e.g. `-1001234567890`) or `@channelname` |
+| `TELEGRAM_MESSAGE_THREAD_ID` | – | Optional topic ID when the target is a forum group |
+
+⚠️ At least one complete channel (LINE and/or Telegram) is required; both can be enabled at once. A channel with only one of its two keys set is a configuration error.
+
+**Telegram setup:** create a bot with @BotFather, add it to the group (and allow it to post), send any message in the group, then open `https://api.telegram.org/bot<TOKEN>/getUpdates` to read `chat.id`.
 | `TUYA_DEVICE_ID_1` … `_10` | ≥1 device | Device IDs. `TUYA_DEVICE_ID` (legacy) also works for device 1 |
 | `TUYA_DEVICE_NAME_1` … `_10` | optional | Display name / location (device 1 also accepts `TUYA_DEVICE_NAME` / `LOCATION_NAME`) |
 | `GOOGLE_APPS_SCRIPT_URL` | optional | Apps Script Web App URL (Option A). Enables logging |
@@ -128,7 +138,7 @@ Edit the defaults in `app/config.py`:
 - **Offline / online handling (silent in LINE)**: every poll checks the device's online flag first. When a device is offline the cloud keeps returning its last *cached* values, so they are **never** evaluated, shown or logged. After `offline_confirm_polls` consecutive offline polls the device state transitions to offline (and back to online when reconnected). **No `DEVICE STATUS` (ON/OFF) alerts or periodic offline reminders are pushed to LINE** — connectivity changes are only tracked internally and logged to Google Sheets.
 - **Read order**: each cycle reads the devices that are online (or not polled yet) first and the currently offline ones last, so a slow or offline device never delays the others.
 - **Precautions footer**: every temperature / status-report Flex Message includes a **📋 ข้อควรปฏิบัติ (Precautions)** section at the bottom. The current text is `[DEMO]` placeholder — replace those lines in `line_notifier.py` → `build_flex_message` with the actual procedures for your facility before going live.
-- A state flag changes only after LINE accepts the message (HTTP 200), so a failed push is retried on the next cycle.
+- A state flag changes only after at least one enabled channel accepts the message (LINE HTTP 200 / Telegram `ok: true`), so a failed push is retried on the next cycle. Telegram receives exactly the messages LINE does (connectivity changes stay silent on both).
 - A failed read on one device does not stop monitoring of the others.
 - Tuya error code `1010` (invalid token) triggers a reconnect and one retry.
 - Logging errors (Apps Script / Sheets) never interrupt monitoring (see above).
@@ -142,6 +152,8 @@ Edit the defaults in `app/config.py`:
 | `Configuration error: Missing .env settings` | Fill in all required keys in `.env` |
 | `Tuya API Error` | Access ID/Secret, endpoint region, device linked to the cloud project |
 | `LINE Error ... 401/403` | Channel access token; bot must be a member of the group |
+| `Telegram Error ... 401` | Bot token is wrong |
+| `Telegram Error ... 400/403` | Wrong chat ID, or the bot is not a member of / not allowed to post in the chat |
 | `Apps Script ... unauthorized` | `GOOGLE_APPS_SCRIPT_TOKEN` must equal script property `API_TOKEN` |
 | `Response is not JSON` | Redeploy the Web App: Execute as **Me**, access **Anyone**; use the `/exec` URL |
 | `Google Sheets unavailable` | (Option B) Sheets API enabled, sheet shared with `client_email` as Editor, correct `GOOGLE_SHEET_ID`, JSON path |

@@ -7,6 +7,8 @@ from .alerts import process_device, send_connectivity
 #from .alerts import process_device
 from .config import Settings
 from .line_notifier import LineNotifier
+from .notifier import MultiNotifier
+from .telegram_notifier import TelegramNotifier
 from .models import DeviceState
 from .data_logger import create_logger
 from .tuya_client import TuyaClient
@@ -18,14 +20,24 @@ def run(settings: Settings) -> None:
         settings.tuya_access_id,
         settings.tuya_access_secret,
     )
-    notifier = LineNotifier(settings.line_token, settings.line_group_id)
+    channels = []
+    if settings.line_token and settings.line_group_id:
+        channels.append(LineNotifier(settings.line_token, settings.line_group_id))
+    if settings.telegram_token and settings.telegram_chat_id:
+        channels.append(TelegramNotifier(
+            settings.telegram_token, settings.telegram_chat_id, settings.telegram_thread_id
+        ))
+    notifier = MultiNotifier(channels)
     logger = create_logger(settings)
 
     print("Connecting to Tuya Cloud...")
     tuya.connect()
     print("Connected successfully!")
     logger.setup()  # never raises; monitoring continues if Sheets is unavailable
-    print("LINE destination: Group chat")
+    if settings.line_token:
+        print("LINE destination: Group chat")
+    if settings.telegram_token:
+        print("Telegram destination: Chat " + str(settings.telegram_chat_id))
     print(f"Configured devices: {len(settings.devices)}")
 
     states = {device.id: DeviceState() for device in settings.devices}
