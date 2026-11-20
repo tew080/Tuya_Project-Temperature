@@ -75,7 +75,7 @@ def build_flex_message(
                     {
                         "type": "text",
                         "text": f"Location: {device.name}",
-                        "size": "30px",
+                        "size": "xl",
                         "color": "#0964e8",
                         "weight": "bold",
                         "wrap": True,
@@ -189,7 +189,10 @@ def build_flex_message(
 
 
 def build_connectivity_flex(rows: Sequence[tuple[str, str, bool]]) -> dict:
-    """One compact message for any number of devices: location, ID, ON/OFF only."""
+    """One compact message for any number of devices: location, ID, ON/OFF only.
+    Currently unused (connectivity notifications are silent by design) but kept
+    ready if you later decide to enable them.
+    """
     header_color = COLOR_OFFLINE if any(not online for _, _, online in rows) else COLOR_ONLINE
 
     items: list[dict] = []
@@ -236,7 +239,7 @@ def build_connectivity_flex(rows: Sequence[tuple[str, str, bool]]) -> dict:
             ],
         })
 
-    '''alt_text = ", ".join(f"{name} {'ON' if online else 'OFF'}" for name, _, online in rows)
+    alt_text = ", ".join(f"{name} {'ON' if online else 'OFF'}" for name, _, online in rows)
     return {
         "type": "flex",
         "altText": f"Device status: {alt_text}"[:400],  # LINE limit
@@ -263,7 +266,7 @@ def build_connectivity_flex(rows: Sequence[tuple[str, str, bool]]) -> dict:
                 "contents": items,
             },
         },
-    }'''
+    }
 
 
 class LineNotifier:
