@@ -24,8 +24,8 @@ class Thresholds:
 @dataclass(frozen=True)
 class Timing:
     interval: int = 60            # seconds between sensor reads
-    #status_interval: int = 5 * 60 * 60  # seconds between status reports | production: 6 * 60 * 60
-    status_interval: int = 2 * 60
+    status_interval: int = 2 * 60  # used for offline reminder only
+    alert_repeat_interval: int = 5 * 60  # re-alert while still out of range (seconds)
     offline_confirm_polls: int = 2  # consecutive offline polls before an OFFLINE alert
 
 @dataclass(frozen=True)

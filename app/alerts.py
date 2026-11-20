@@ -1,9 +1,10 @@
 """Alert / recovery / connectivity state machine, per device.
 
-Only sends notifications for dangerous conditions (out-of-range temperature /
-humidity and confirmed offline). Recoveries clear internal latches silently so
-re-alerting works correctly when the problem returns. Periodic OK status
-reports are disabled.
+Behaviour:
+- First time a value goes out of range → send alert + set latch
+- While still out of range → re-alert every `timing.alert_repeat_interval` (default 5 min)
+- When value returns to normal → send recovery message + clear latch
+- Offline handling remains silent in the chat (only Events log)
 """
 from __future__ import annotations
 
@@ -29,21 +30,20 @@ STATUS_OFFLINE = "OFFLINE"
 
 @dataclass
 class ConnectivityChange:
-    """A device going ON/OFF (or a reminder that it is still OFF). Collected over one
-    polling cycle; apply() runs after the change is recorded. Notifications for
-    connectivity are intentionally silent in the current design (only Events log).
+    """A device going ON/OFF (or a reminder that it is still OFF).
+    Notifications for connectivity are intentionally silent (only Events log).
     """
     device: Device
     online: bool
     apply: Callable[[], None]
-    event: str | None = None            # Events-log title; None for a periodic reminder
+    event: str | None = None
     reading: Reading | None = None
 
 
 @dataclass
 class _Event:
-    """A notification-worthy dangerous change found in one poll. apply() updates the
-    latch and runs only after the channel has accepted the message."""
+    """A notification-worthy change. apply() updates latches only after the
+    channel accepts the message."""
     title: str
     color: str
     detail: str
@@ -73,21 +73,10 @@ def process_device(
     connectivity: list[ConnectivityChange],
     offline_reminder: list[float],
 ) -> None:
-    """Handle one poll of one device.
-
-    Only dangerous conditions generate notifications:
-      - Temperature below temp_min
-      - Temperature above temp_max
-      - Humidity above hum_limit
-      - Confirmed offline (handled via connectivity list + Events log)
-
-    Latches change only after a successful send, so a failed push is retried.
-    Recoveries clear latches silently (no notification) so the next violation
-    will alert again. Values of an offline device are never evaluated.
-    """
+    """Handle one poll of one device."""
     if snapshot.online:
         _process_online(
-            device, state, snapshot.reading, notifier, limits, logger, connectivity
+            device, state, snapshot.reading, notifier, limits, timing, logger, connectivity
         )
     else:
         _process_offline(device, state, timing, logger, connectivity, offline_reminder)
@@ -105,7 +94,7 @@ def send_connectivity(changes: list[ConnectivityChange], logger: DataLogger) -> 
 
 
 def _process_online(
-    device, state, reading, notifier, limits, logger, connectivity
+    device, state, reading, notifier, limits, timing, logger, connectivity
 ) -> None:
     temperature, humidity = reading
     print(
@@ -127,42 +116,79 @@ def _process_online(
         ))
     else:
         state.online = True
-        state.offline_since = None  # short blip that was never notified
+        state.offline_since = None
 
     logger.log_reading(device, reading, reading_status(reading, limits))
 
     range_text = f"Allowed range: {limits.temp_min:.1f}-{limits.temp_max:.1f} C"
+    now = time.monotonic()
+    repeat_due = (now - state.last_status_sent) >= timing.alert_repeat_interval
 
-    # ── Temperature too low (dangerous) ───────────────────────────────────
-    if temperature < limits.temp_min and not state.temp_low_alert:
+    # ── Temperature too low ───────────────────────────────────────────────
+    if temperature < limits.temp_min:
+        if not state.temp_low_alert:
+            # First time entering the alarm
+            events.append(_Event(
+                "TEMPERATURE TOO LOW", COLOR_LOW,
+                f"Temperature is below {limits.temp_min:.1f} C. {range_text}",
+                set_state(temp_low_alert=True),
+            ))
+        elif repeat_due:
+            # Still out of range → re-alert every 5 minutes
+            events.append(_Event(
+                "TEMPERATURE TOO LOW", COLOR_LOW,
+                f"Temperature is still below {limits.temp_min:.1f} C. {range_text}",
+                lambda: None,
+            ))
+    elif state.temp_low_alert:
+        # Recovered
         events.append(_Event(
-            "TEMPERATURE TOO LOW", COLOR_LOW,
-            f"Temperature is below {limits.temp_min:.1f} C. {range_text}",
-            set_state(temp_low_alert=True),
+            "TEMPERATURE RECOVERED", COLOR_OK,
+            "Temperature has returned above the minimum limit.",
+            set_state(temp_low_alert=False),
         ))
-    elif temperature >= limits.temp_min and state.temp_low_alert:
-        # Recovery: clear latch silently so a future violation will alert again
-        state.temp_low_alert = False
 
-    # ── Temperature too high (dangerous) ──────────────────────────────────
-    if temperature > limits.temp_max and not state.temp_high_alert:
+    # ── Temperature too high ──────────────────────────────────────────────
+    if temperature > limits.temp_max:
+        if not state.temp_high_alert:
+            events.append(_Event(
+                "TEMPERATURE TOO HIGH", COLOR_HIGH,
+                f"Temperature exceeds {limits.temp_max:.1f} C. {range_text}",
+                set_state(temp_high_alert=True),
+            ))
+        elif repeat_due:
+            events.append(_Event(
+                "TEMPERATURE TOO HIGH", COLOR_HIGH,
+                f"Temperature is still above {limits.temp_max:.1f} C. {range_text}",
+                lambda: None,
+            ))
+    elif state.temp_high_alert:
         events.append(_Event(
-            "TEMPERATURE TOO HIGH", COLOR_HIGH,
-            f"Temperature exceeds {limits.temp_max:.1f} C. {range_text}",
-            set_state(temp_high_alert=True),
+            "TEMPERATURE RECOVERED", COLOR_OK,
+            "Temperature has returned below the maximum limit.",
+            set_state(temp_high_alert=False),
         ))
-    elif temperature <= limits.temp_max and state.temp_high_alert:
-        state.temp_high_alert = False
 
-    # ── Humidity too high (dangerous) ─────────────────────────────────────
-    if humidity > limits.hum_limit and not state.hum_alert:
+    # ── Humidity too high ─────────────────────────────────────────────────
+    if humidity > limits.hum_limit:
+        if not state.hum_alert:
+            events.append(_Event(
+                "HUMIDITY TOO HIGH", COLOR_HUMIDITY,
+                f"Humidity exceeds the limit of {limits.hum_limit:.1f} %.",
+                set_state(hum_alert=True),
+            ))
+        elif repeat_due:
+            events.append(_Event(
+                "HUMIDITY TOO HIGH", COLOR_HUMIDITY,
+                f"Humidity is still above {limits.hum_limit:.1f} %.",
+                lambda: None,
+            ))
+    elif state.hum_alert:
         events.append(_Event(
-            "HUMIDITY TOO HIGH", COLOR_HUMIDITY,
-            f"Humidity exceeds the limit of {limits.hum_limit:.1f} %.",
-            set_state(hum_alert=True),
+            "HUMIDITY RECOVERED", COLOR_OK,
+            "Humidity has returned to the normal range.",
+            set_state(hum_alert=False),
         ))
-    elif humidity <= limits.hum_limit and state.hum_alert:
-        state.hum_alert = False
 
     def deliver(title: str, color: str, detail: str, carried: list[_Event]) -> bool:
         if not notifier.send_flex(device, title, color, reading, detail, online=True):
@@ -170,9 +196,10 @@ def _process_online(
         for event in carried:
             event.apply()
             logger.log_event(device, reading, event.title, event.detail)
+        state.last_status_sent = time.monotonic()
         return True
 
-    # Only send when there is at least one dangerous condition
+    # Send one message per event (order: temp low → temp high → humidity)
     for event in events:
         deliver(event.title, event.color, event.detail, [event])
 
@@ -195,7 +222,7 @@ def _process_offline(device, state, timing, logger, connectivity, offline_remind
         f"cached cloud values ignored{pending}"
     )
     if not confirmed:
-        return  # debounce: wait for confirmation before treating as offline
+        return
 
     logger.log_reading(device, None, STATUS_OFFLINE)
 
@@ -203,8 +230,6 @@ def _process_offline(device, state, timing, logger, connectivity, offline_remind
         def went_offline() -> None:
             state.online = False
             state.last_status_sent = time.monotonic()
-            # Sync the shared timer so the next reminder is counted from this
-            # offline event, preventing an immediate reminder on the next tick.
             offline_reminder[0] = time.monotonic()
 
         connectivity.append(
@@ -212,7 +237,7 @@ def _process_offline(device, state, timing, logger, connectivity, offline_remind
         )
         return
 
-    # Periodic offline reminder (shared timer → all offline devices in one cycle)
+    # Periodic offline reminder (shared timer)
     if time.monotonic() - offline_reminder[0] >= timing.status_interval:
         def reminded() -> None:
             offline_reminder[0] = time.monotonic()
