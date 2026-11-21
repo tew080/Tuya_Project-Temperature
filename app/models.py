@@ -40,3 +40,4 @@ class DeviceState:
     online: bool | None = None          # last *notified* connectivity; None = not known yet
     offline_polls: int = 0              # consecutive offline polls (debounce)
     offline_since: datetime | None = None
+    last_report_sent: float = field(default_factory=time.monotonic)  # report timer, separate from alerts

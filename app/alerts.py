@@ -203,6 +203,21 @@ def _process_online(
     for event in events:
         deliver(event.title, event.color, event.detail, [event])
 
+    # Periodic status report: only while the device is inside its limits.
+    # Uses its own timer (last_report_sent), so repeat alerts are unaffected.
+    in_range = (
+        limits.temp_min <= temperature <= limits.temp_max
+        and humidity <= limits.hum_limit
+    )
+    if in_range and now - state.last_report_sent >= timing.report_interval:
+        detail = (
+            f"Status normal. Allowed range: {limits.temp_min:.1f}-{limits.temp_max:.1f} C, "
+            f"humidity limit {limits.hum_limit:.1f} %."
+        )
+        if notifier.send_flex(device, "STATUS REPORT", COLOR_OK, reading, detail, online=True):
+            state.last_report_sent = time.monotonic()
+            logger.log_event(device, reading, "STATUS REPORT", detail)
+
 
 def _process_offline(device, state, timing, logger, connectivity, offline_reminder) -> None:
     if state.offline_since is None:
