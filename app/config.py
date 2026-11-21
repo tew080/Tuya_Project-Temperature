@@ -1,9 +1,10 @@
 """Environment loading, validation, thresholds and timing."""
 from __future__ import annotations
 
+import math
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -54,6 +55,39 @@ class Settings:
     telegram_thread_id: int | None = None
 
 
+def _load_device_thresholds(number: int) -> Thresholds | None:
+    """Optional per-device limits, e.g. TUYA_TEMP_MIN_2 (for TUYA_DEVICE_ID_2).
+    Keys that are not set keep the global defaults; None means no overrides."""
+    keys = {
+        "temp_min": f"TUYA_TEMP_MIN_{number}",
+        "temp_max": f"TUYA_TEMP_MAX_{number}",
+        "hum_limit": f"TUYA_HUM_LIMIT_{number}",
+    }
+    overrides: dict[str, float] = {}
+    for field_name, key in keys.items():
+        raw = _env(key)
+        if raw is None:
+            continue
+        try:
+            value = float(raw)
+        except ValueError:
+            raise ValueError(f"{key} must be a number, got: {raw!r}") from None
+        if not math.isfinite(value):
+            raise ValueError(f"{key} must be a finite number, got: {raw!r}")
+        overrides[field_name] = value
+
+    if not overrides:
+        return None
+    limits = replace(Thresholds(), **overrides)
+    if not 0 <= limits.hum_limit <= 100:
+        raise ValueError(f"TUYA_HUM_LIMIT_{number} must be between 0 and 100")
+    if limits.temp_min >= limits.temp_max:
+        raise ValueError(
+            f"Device {number}: TUYA_TEMP_MIN_{number} must be lower than TUYA_TEMP_MAX_{number}"
+        )
+    return limits
+
+
 def load_devices() -> tuple[Device, ...]:
     """Load up to MAX_DEVICES devices; keeps compatibility with the legacy .env keys."""
     devices: list[Device] = []
@@ -80,7 +114,11 @@ def load_devices() -> tuple[Device, ...]:
             raise ValueError(f"Duplicate Tuya Device ID found for device {number}")
 
         seen_ids.add(device_id)
-        devices.append(Device(id=device_id, name=name.strip()))
+        devices.append(Device(
+            id=device_id,
+            name=name.strip(),
+            thresholds=_load_device_thresholds(number),
+        ))
 
     if not devices:
         raise ValueError(

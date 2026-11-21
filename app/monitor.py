@@ -45,7 +45,12 @@ def run(settings: Settings) -> None:
     MAX_CONSECUTIVE_FAILURES = 3   # ถ้า fail ติดกัน 3 รอบ → force reconnect
 
     for index, device in enumerate(settings.devices, start=1):
-        print(f"Device {index}: {device.name} | ID: {device.id}")
+        limits = device.thresholds or settings.thresholds
+        print(
+            f"Device {index}: {device.name} | ID: {device.id} | "
+            f"Range: {limits.temp_min:.1f}-{limits.temp_max:.1f} C | "
+            f"Humidity max: {limits.hum_limit:.1f} %"
+        )
 
     print("Multi-device monitoring started. Press Ctrl+C to stop.")
 
@@ -71,7 +76,7 @@ def run(settings: Settings) -> None:
                     states[device.id],
                     snapshot,
                     notifier,
-                    settings.thresholds,
+                    device.thresholds or settings.thresholds,
                     settings.timing,
                     logger,
                     connectivity,

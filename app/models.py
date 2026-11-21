@@ -4,13 +4,17 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
+
+if TYPE_CHECKING:
+    from .config import Thresholds
 
 
 @dataclass(frozen=True)
 class Device:
     id: str
     name: str
+    thresholds: Thresholds | None = None  # per-device override; None = global limits
 
 
 class Reading(NamedTuple):
