@@ -11,9 +11,24 @@ TOKEN_INVALID_CODE = 1010
 class TuyaClient:
     def __init__(self, endpoint: str, access_id: str, access_secret: str) -> None:
         self._api = TuyaOpenAPI(endpoint, access_id, access_secret)
+        self._endpoint = endpoint
+        self._access_id = access_id
+        self._access_secret = access_secret
 
     def connect(self) -> None:
         self._api.connect()
+
+    def reconnect(self) -> bool:
+        """พยายามเชื่อมต่อ Tuya Cloud ใหม่เมื่อเน็ตหลุดหรือ token หมดอายุ"""
+        try:
+            print("Attempting to reconnect to Tuya Cloud...")
+            self._api = TuyaOpenAPI(self._endpoint, self._access_id, self._access_secret)
+            self._api.connect()
+            print("Tuya reconnected successfully!")
+            return True
+        except Exception as error:
+            print(f"Tuya reconnect failed: {error}")
+            return False
 
     def read_device(self, device_id: str) -> DeviceSnapshot | None:
         """Return the device's connectivity and, only when online, its reading.
@@ -50,24 +65,26 @@ class TuyaClient:
 
     # ── internals ─────────────────────────────────────────────────────────
     def _get(self, path: str, device_id: str) -> dict | None:
-        """GET with one reconnect on an invalid token. None on any failure."""
+        """GET with automatic reconnect on token invalid or network error."""
         response = self._api.get(path, {})
 
         if not response or not response.get("success"):
             print(f"Tuya API Error [{device_id}]:", response)
 
-            if response and response.get("code") == TOKEN_INVALID_CODE:
-                print("Tuya token invalid. Reconnecting to Tuya Cloud...")
-                try:
-                    self._api.connect()
+            # Token หมดอายุ หรือเน็ตหลุด → พยายาม reconnect 1 ครั้ง
+            should_reconnect = (
+                response is None
+                or response.get("code") == TOKEN_INVALID_CODE
+                or not response.get("success")
+            )
+            if should_reconnect:
+                if self.reconnect():
                     response = self._api.get(path, {})
-                except Exception as error:
-                    print(f"Tuya reconnect failed [{device_id}]:", error)
-                    return None
+                    if response and response.get("success"):
+                        return response
 
-            if not response or not response.get("success"):
-                print(f"Unable to read device [{device_id}].")
-                return None
+            print(f"Unable to read device [{device_id}].")
+            return None
         return response
 
     @staticmethod

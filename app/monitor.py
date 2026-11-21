@@ -4,7 +4,6 @@ from __future__ import annotations
 import time
 
 from .alerts import process_device, send_connectivity
-#from .alerts import process_device
 from .config import Settings
 from .line_notifier import LineNotifier
 from .notifier import MultiNotifier
@@ -41,8 +40,9 @@ def run(settings: Settings) -> None:
     print(f"Configured devices: {len(settings.devices)}")
 
     states = {device.id: DeviceState() for device in settings.devices}
-
     offline_reminder = [time.monotonic()]
+    consecutive_failures = 0
+    MAX_CONSECUTIVE_FAILURES = 3   # ถ้า fail ติดกัน 3 รอบ → force reconnect
 
     for index, device in enumerate(settings.devices, start=1):
         print(f"Device {index}: {device.name} | ID: {device.id}")
@@ -51,18 +51,21 @@ def run(settings: Settings) -> None:
 
     while True:
         try:
-            connectivity = []  # ON/OFF changes of this cycle, sent as one message below
+            connectivity = []
 
             # Devices seen online (or not polled yet) first; those currently offline last.
             ordered = sorted(
                 settings.devices, key=lambda device: states[device.id].offline_polls > 0
             )
+
+            success_count = 0
             for device in ordered:
                 snapshot = tuya.read_device(device.id)
                 if snapshot is None:
                     # Unknown state (API error): skip. Does not stop other devices.
                     continue
 
+                success_count += 1
                 process_device(
                     device,
                     states[device.id],
@@ -75,6 +78,16 @@ def run(settings: Settings) -> None:
                     offline_reminder,
                 )
 
+            # ถ้าอ่านอุปกรณ์ไม่ได้เลยติดกันหลายรอบ → พยายาม reconnect
+            if success_count == 0:
+                consecutive_failures += 1
+                print(f"No devices readable (failure {consecutive_failures}/{MAX_CONSECUTIVE_FAILURES})")
+                if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
+                    tuya.reconnect()
+                    consecutive_failures = 0
+            else:
+                consecutive_failures = 0
+
             send_connectivity(connectivity, logger)
             logger.flush()
             time.sleep(settings.timing.interval)
@@ -84,6 +97,8 @@ def run(settings: Settings) -> None:
             break
         except Exception as error:
             print("Monitoring Error:", error)
+            # พยายาม reconnect เมื่อเกิด error ใหญ่
+            tuya.reconnect()
             time.sleep(settings.timing.interval)
 
     try:
