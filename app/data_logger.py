@@ -175,8 +175,16 @@ def create_logger(settings: "Settings") -> DataLogger:
         from .apps_script_logger import AppsScriptLogger
 
         print(f"Data logging: Google Sheets via Apps Script (interval {cfg.log_interval}s)")
+        limits = {
+            "temp_min": settings.thresholds.temp_min,
+            "temp_max": settings.thresholds.temp_max,
+            "hum_limit": settings.thresholds.hum_limit,
+            "log_interval": cfg.log_interval,
+            "repeat_interval": settings.timing.alert_repeat_interval,
+            "offline_after": settings.timing.interval * settings.timing.offline_confirm_polls,
+        }
         return AppsScriptLogger(
-            cfg.apps_script_url, cfg.apps_script_token, settings.devices, cfg.log_interval
+            cfg.apps_script_url, cfg.apps_script_token, settings.devices, cfg.log_interval, limits
         )
 
     from .sheets_logger import SheetsLogger

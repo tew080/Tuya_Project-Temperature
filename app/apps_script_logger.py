@@ -17,11 +17,13 @@ class AppsScriptLogger(BufferedLogger):
     NAME = "Apps Script logging"
 
     def __init__(
-        self, url: str, token: str, devices: Sequence[Device], log_interval: int
+        self, url: str, token: str, devices: Sequence[Device], log_interval: int,
+        limits: dict | None = None,
     ) -> None:
         super().__init__(devices, log_interval)
         self._url = url
         self._token = token
+        self._limits = limits
         self._session = requests.Session()
 
     def _post(self, payload: dict) -> dict:
@@ -52,10 +54,13 @@ class AppsScriptLogger(BufferedLogger):
         return data
 
     def _connect(self) -> None:
-        data = self._post({
+        payload = {
             "action": "setup",
             "devices": [{"id": d.id, "name": d.name} for d in self._devices],
-        })
+        }
+        if self._limits:
+            payload["limits"] = self._limits
+        data = self._post(payload)
         print(f"Apps Script connected: {data.get('spreadsheet', 'spreadsheet')}")
 
     def _send(self, kind: str, records: list[dict], batch_id: str) -> None:
