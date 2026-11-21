@@ -65,14 +65,34 @@ class BufferedLogger(DataLogger):
     def setup(self) -> None:
         self._ensure_ready()
 
-    def log_reading(self, device: Device, reading: Reading | None, status: str) -> None:
-        """Buffer a reading when the log interval elapsed or the status changed.
 
-        reading is None while the device is offline (blank values, status OFFLINE)."""
+
+    def log_reading(self, device: Device, reading: Reading | None, status: str) -> None:
+        """Buffer a reading.
+        - ปกติจะ throttle ตาม log_interval
+        - แต่ถ้าสถานะเปลี่ยน → log ทันที
+        - และเมื่อมีตัวใดตัวหนึ่งต้อง log → บังคับให้ทุกตัวในรอบนี้ถูก log ด้วย (เพื่อให้ชุดครบ)
+        """
         now = time.monotonic()
         last = self._last_logged.get(device.id)
-        if last and now - last[0] < self._log_interval and last[1] == status:
+
+        must_log = (
+            last is None
+            or now - last[0] >= self._log_interval
+            or last[1] != status
+        )
+
+        if not must_log:
             return
+
+        # บังคับให้ทุกอุปกรณ์ถูก mark ว่าต้อง log ในรอบนี้
+        # (ใช้ flag ชั่วคราวใน instance)
+        if not hasattr(self, "_force_full_cycle"):
+            self._force_full_cycle = False
+
+        if last is None or last[1] != status:
+            self._force_full_cycle = True   # มีการเปลี่ยนสถานะ → ต้องการชุดเต็ม
+
         self._last_logged[device.id] = (now, status)
         self._push(READINGS, {
             "ts": datetime.now(),

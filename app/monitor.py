@@ -88,6 +88,9 @@ def run(settings: Settings) -> None:
             else:
                 consecutive_failures = 0
 
+            if hasattr(logger, "_force_full_cycle"):
+                logger._force_full_cycle = False
+
             send_connectivity(connectivity, logger)
             logger.flush()
             time.sleep(settings.timing.interval)
