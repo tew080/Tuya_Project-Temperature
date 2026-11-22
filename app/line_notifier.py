@@ -324,6 +324,8 @@ class LineNotifier:
         if response.status_code != 200:
             self._failing = True
             print(f"LINE Error [{label}]:", response.status_code, response.text)
+            if response.status_code == 429:
+                print("LINE rate/monthly message limit reached: alerts continue on other channels")
             return False
 
         if self._failing:

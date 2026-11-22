@@ -32,7 +32,10 @@ class DeviceSnapshot:
 
 @dataclass
 class DeviceState:
-    """Per-device alert latches, connectivity state and report timer (mutable)."""
+    """Per-device alert latches, connectivity state and timers (mutable).
+
+    Fields in state_store.PERSISTED_* survive a restart (data/state.json).
+    """
     temp_low_alert: bool = False
     temp_high_alert: bool = False
     hum_alert: bool = False
@@ -44,3 +47,12 @@ class DeviceState:
     temp_low_since: datetime | None = None   # when the current alarm started
     temp_high_since: datetime | None = None
     hum_since: datetime | None = None
+    # ── added for robustness ──────────────────────────────────────────────
+    offline_alert_since: datetime | None = None  # set once an OFFLINE alert was delivered
+    read_fail_polls: int = 0                     # consecutive polls where the API read failed
+    read_fail_since: datetime | None = None
+    read_fail_notified: bool = False
+    # per alarm kind: monotonic time of the last delivered message (own repeat timer)
+    last_alert: dict[str, float] = field(default_factory=dict)
+    # per alarm kind: (first time seen out of range, consecutive polls) before the alert latches
+    pending: dict[str, tuple[datetime, int]] = field(default_factory=dict)

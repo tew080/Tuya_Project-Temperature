@@ -2,19 +2,47 @@
 from __future__ import annotations
 
 import time
-from pathlib import Path
 
-from .alerts import process_device, send_connectivity
-from .config import Settings
+from .alerts import (
+    process_device, process_read_failure, process_read_ok, send_connectivity,
+)
+from .config import ROOT_DIR, Settings
 from .data_logger import create_logger
+from .health import Heartbeat
 from .line_notifier import LineNotifier
-from .models import DeviceState
 from .notifier import MultiNotifier
+from .state_store import StateStore
 from .telegram_notifier import TelegramNotifier
 from .tuya_client import TuyaClient
 
-# StopMonitor.bat สร้างไฟล์นี้เพื่อ shutdown แบบ graceful (flush ก่อนออก)
-STOP_FLAG = Path("stop.flag")
+# StopMonitor.bat creates this file to request a graceful shutdown (flush before exit).
+STOP_FLAG = ROOT_DIR / "stop.flag"
+STATE_FILE = ROOT_DIR / "data" / "state.json"
+MAX_CONSECUTIVE_FAILURES = 3
+CONNECT_RETRY_DELAY = 30
+
+
+def _sleep(seconds: float) -> bool:
+    """Sleep in 1 s steps so the stop flag is noticed quickly. True = stop requested."""
+    deadline = time.monotonic() + max(0.0, seconds)
+    while True:
+        if STOP_FLAG.exists():
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(1.0, remaining))
+
+
+def _connect_with_retry(tuya: TuyaClient) -> bool:
+    """Keep trying until Tuya accepts the credentials (e.g. the PC booted before the
+    network was ready). Returns False only if a stop was requested meanwhile."""
+    while True:
+        if tuya.connect():
+            return True
+        print(f"Tuya connect failed (retry in {CONNECT_RETRY_DELAY}s)")
+        if _sleep(CONNECT_RETRY_DELAY):
+            return False
 
 
 def run(settings: Settings) -> None:
@@ -32,48 +60,49 @@ def run(settings: Settings) -> None:
         ))
     notifier = MultiNotifier(channels)
     logger = create_logger(settings)
+    heartbeat = Heartbeat(settings.heartbeat_url, settings.heartbeat_interval)
+    store = StateStore(STATE_FILE)
+    states = store.load(device.id for device in settings.devices)
 
-    print("Connecting to Tuya Cloud...")
-    tuya.connect()
-    print("Connected successfully!")
-    logger.setup()  # never raises; monitoring continues if Sheets is unavailable
-    if settings.line_token:
-        print("LINE destination: Group chat")
-    if settings.telegram_token:
-        print("Telegram destination: Chat " + str(settings.telegram_chat_id))
-    print(f"Configured devices: {len(settings.devices)}")
+    STOP_FLAG.unlink(missing_ok=True)  # leftover from a previous run
 
-    states = {device.id: DeviceState() for device in settings.devices}
-    offline_reminder = [time.monotonic()]
-    read_failed: set[str] = set()  # devices whose last read failed (for the recovery notice)
-    consecutive_failures = 0
-    MAX_CONSECUTIVE_FAILURES = 3
-
-    for index, device in enumerate(settings.devices, start=1):
-        limits = device.thresholds or settings.thresholds
-        print(
-            f"Device {index}: {device.name} | ID: {device.id} | "
-            f"Range: {limits.temp_min:.1f}-{limits.temp_max:.1f} C | "
-            f"Humidity max: {limits.hum_limit:.1f} %"
-        )
-
-    # ลบ stop flag ที่อาจค้างจากการ run ครั้งก่อน
-    STOP_FLAG.unlink(missing_ok=True)
-    print("Multi-device monitoring started. Press Ctrl+C to stop.")
-
-    # [FIX] ใช้ try/finally เพื่อรับประกันว่า logger.flush() จะรันเสมอ
-    # ไม่ว่าจะออกด้วย Ctrl+C, stop flag, หรือ exception ที่ไม่คาดคิด
     try:
+        print("Connecting to Tuya Cloud...")
+        if not _connect_with_retry(tuya):
+            print("Stop flag detected while connecting - exiting.")
+            STOP_FLAG.unlink(missing_ok=True)
+            return
+        print("Connected successfully!")
+        logger.setup()  # never raises; monitoring continues if Sheets is unavailable
+        if settings.line_token:
+            print("LINE destination: Group chat")
+        if settings.telegram_token:
+            print("Telegram destination: Chat " + str(settings.telegram_chat_id))
+        if settings.heartbeat_url:
+            print("Heartbeat: enabled")
+        print(f"Configured devices: {len(settings.devices)}")
+
+        offline_reminder = [time.monotonic()]
+        read_failed: set[str] = set()  # devices whose last read failed (for the recovery notice)
+        consecutive_failures = 0
+
+        for index, device in enumerate(settings.devices, start=1):
+            limits = device.thresholds or settings.thresholds
+            print(
+                f"Device {index}: {device.name} | ID: {device.id} | "
+                f"Range: {limits.temp_min:.1f}-{limits.temp_max:.1f} C | "
+                f"Humidity max: {limits.hum_limit:.1f} %"
+            )
+
+        print("Multi-device monitoring started. Press Ctrl+C to stop.")
+
         while True:
-            # ── Graceful shutdown (StopMonitor.bat) ─────────────────────────────
             if STOP_FLAG.exists():
                 STOP_FLAG.unlink(missing_ok=True)
-                print("Stop flag detected — shutting down gracefully.")
+                print("Stop flag detected - shutting down gracefully.")
                 break
 
-            # [FIX] บันทึกเวลาเริ่มรอบ เพื่อ compensate เวลาที่ใช้ poll + process
-            # ทำให้ interval จริงสม่ำเสมอ ไม่ drift เรื่อยๆ
-            cycle_start = time.monotonic()
+            cycle_start = time.monotonic()  # compensates poll+process time: no drift
 
             try:
                 connectivity = []
@@ -85,29 +114,41 @@ def run(settings: Settings) -> None:
 
                 success_count = 0
                 for device in ordered:
-                    snapshot = tuya.read_device(device.id)
-                    if snapshot is None:
-                        # Unknown state (API error): skip. Does not stop other devices.
-                        if device.id not in read_failed:
-                            read_failed.add(device.id)
-                            print(f"Device read failed: {device.name} (skipped this cycle)")
-                        continue
-                    if device.id in read_failed:
-                        read_failed.discard(device.id)
-                        print(f"Device readable again: {device.name}")
+                    state = states[device.id]
+                    try:  # one broken device must never stop the others
+                        try:
+                            snapshot = tuya.read_device(device.id)
+                        except Exception as error:  # treated like an API failure
+                            print(f"Device read error [{device.name}]: {error!r}")
+                            snapshot = None
+                        if snapshot is None:
+                            # Unknown state (API error): escalate after several polls.
+                            if device.id not in read_failed:
+                                read_failed.add(device.id)
+                                print(f"Device read failed: {device.name} (skipped this cycle)")
+                            process_read_failure(
+                                device, state, notifier, settings.timing, logger
+                            )
+                            continue
+                        if device.id in read_failed:
+                            read_failed.discard(device.id)
+                            print(f"Device readable again: {device.name}")
+                        process_read_ok(device, state, snapshot, notifier, logger)
 
-                    success_count += 1
-                    process_device(
-                        device,
-                        states[device.id],
-                        snapshot,
-                        notifier,
-                        device.thresholds or settings.thresholds,
-                        settings.timing,
-                        logger,
-                        connectivity,
-                        offline_reminder,
-                    )
+                        success_count += 1
+                        process_device(
+                            device,
+                            state,
+                            snapshot,
+                            notifier,
+                            device.thresholds or settings.thresholds,
+                            settings.timing,
+                            logger,
+                            connectivity,
+                            offline_reminder,
+                        )
+                    except Exception as error:
+                        print(f"Device error [{device.name}]: {error!r}")
 
                 if success_count == 0:
                     consecutive_failures += 1
@@ -116,37 +157,37 @@ def run(settings: Settings) -> None:
                         f"(failure {consecutive_failures}/{MAX_CONSECUTIVE_FAILURES})"
                     )
                     if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
-                        tuya.reconnect()
+                        tuya.reconnect(force=True)
                         consecutive_failures = 0
                 else:
                     consecutive_failures = 0
 
                 send_connectivity(connectivity, logger)
                 logger.flush()
-
-                # Sleep เฉพาะเวลาที่เหลือของรอบ เพื่อให้ interval สม่ำเสมอ
-                elapsed = time.monotonic() - cycle_start
-                time.sleep(max(0.0, settings.timing.interval - elapsed))
-
-            except KeyboardInterrupt:
-                print("\nMonitoring stopped.")
-                break
+                notifier.retry_pending()
+                store.save(states)
+                if success_count > 0:
+                    heartbeat.ping()  # silence here = external service raises the alarm
 
             except Exception as error:
                 print("Monitoring Error:", error)
-                tuya.reconnect()
-                # Sleep เวลาที่เหลือหลัง error ด้วย เพื่อไม่ให้ hammer API
-                elapsed = time.monotonic() - cycle_start
-                try:
-                    time.sleep(max(0.0, settings.timing.interval - elapsed))
-                except KeyboardInterrupt:
-                    print("\nMonitoring stopped.")
-                    break
+                tuya.reconnect(force=True)
+
+            if _sleep(settings.timing.interval - (time.monotonic() - cycle_start)):
+                STOP_FLAG.unlink(missing_ok=True)
+                print("Stop flag detected - shutting down gracefully.")
+                break
+
+    except KeyboardInterrupt:
+        print("\nMonitoring stopped.")
 
     finally:
-        # รับประกันว่า flush รันเสมอ ไม่ว่าจะออกทางไหน
         print("Flushing pending log records...")
         try:
             logger.flush()
         except Exception as error:
-            print("Final flush error (some records may be lost):", error)
+            print("Final flush error (records stay in the local spool):", error)
+        try:
+            store.save(states)
+        except Exception as error:
+            print("Final state save error:", error)

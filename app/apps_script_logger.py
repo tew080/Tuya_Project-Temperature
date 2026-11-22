@@ -9,7 +9,7 @@ import requests
 from .data_logger import EVENTS, READINGS, BufferedLogger
 from .models import Device
 
-REQUEST_TIMEOUT = 30  # Apps Script cold starts can take several seconds
+REQUEST_TIMEOUT = (10, 30)  # (connect, read): cold starts take seconds, a dead network must fail fast
 SHEET_BY_KIND = {READINGS: "Readings", EVENTS: "Events"}
 
 

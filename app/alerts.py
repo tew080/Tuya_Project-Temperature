@@ -1,13 +1,18 @@
 """Alert / recovery / connectivity state machine, per device.
 
 Behaviour:
-- First time a value goes out of range → alert (phase "start"), sets latch and start time
-- While still out of range → [ONGOING] re-alert every `timing.alert_repeat_interval` (default 5 min)
-  with how long the alarm has lasted (phase "ongoing")
+- Value goes out of range → alert (phase "start") once it stays out of range for
+  `timing.alert_confirm_polls` polls (default 1); the start time is the FIRST time it
+  was seen out of range, even if the message needed several retries to get through
+- While still out of range → [ONGOING] re-alert every `timing.alert_repeat_interval`
+  (own timer per alarm kind) with how long the alarm has lasted (phase "ongoing")
 - When value returns to normal → [RECOVERED] message with the total duration (phase "end")
 - Each alarm is an "episode"; notifiers use it to thread start/ongoing/recovered messages
 - Periodic STATUS REPORT for devices inside their limits (own timer, phase "single")
-- Offline handling remains silent in the chat (only Events log)
+- Sensor OFFLINE longer than `timing.offline_alert_after` → one DEVICE OFFLINE alert,
+  then [RECOVERED] DEVICE ONLINE (short blips stay silent, only the Events log)
+- Sensor cannot be READ (cloud/API error) for `timing.read_fail_alert_polls` polls →
+  one CANNOT READ DEVICE alert, then [RECOVERED]
 """
 from __future__ import annotations
 
@@ -37,7 +42,8 @@ TAG_RECOVERED = "[RECOVERED]"
 @dataclass
 class ConnectivityChange:
     """A device going ON/OFF (or a reminder that it is still OFF).
-    Notifications for connectivity are intentionally silent (only Events log).
+    Chat notifications for short connectivity changes are intentionally silent
+    (only Events log); long outages are announced by the OFFLINE alert below.
     """
     device: Device
     online: bool
@@ -57,6 +63,7 @@ class _Event:
     precautions: bool = True      # False for recovery and status messages
     episode: str | None = None    # alarm this message belongs to
     phase: str = "single"         # start | ongoing | end | single
+    kind: str | None = None       # alarm kind: owns the repeat timer
 
 
 def _clock(moment: datetime | None) -> str:
@@ -107,11 +114,13 @@ def process_device(
             device, state, snapshot.reading, notifier, limits, timing, logger, connectivity
         )
     else:
-        _process_offline(device, state, timing, logger, connectivity, offline_reminder)
+        _process_offline(
+            device, state, notifier, timing, logger, connectivity, offline_reminder
+        )
 
 
 def send_connectivity(changes: list[ConnectivityChange], logger: DataLogger) -> None:
-    """Apply ON/OFF changes and log them to Sheets. Notifications are silent by design."""
+    """Apply ON/OFF changes and log them to Sheets."""
     for change in changes:
         change.apply()
         if change.event:
@@ -120,6 +129,54 @@ def send_connectivity(changes: list[ConnectivityChange], logger: DataLogger) -> 
                 "Connection restored" if change.online else "Connection lost",
             )
 
+
+# ── API read failures (state unknown) ─────────────────────────────────────────
+
+def process_read_failure(
+    device: Device, state: DeviceState, notifier: Notifier, timing: Timing, logger: DataLogger
+) -> None:
+    """The cloud call failed (API error, expired subscription, no internet...).
+    Nothing is known about the sensor, so escalate after several failed polls."""
+    state.read_fail_polls += 1
+    if state.read_fail_since is None:
+        state.read_fail_since = datetime.now()
+    if state.read_fail_notified or state.read_fail_polls < timing.read_fail_alert_polls:
+        return
+    title = f"CANNOT READ DEVICE (since {_clock(state.read_fail_since)})"
+    detail = (
+        f"No valid data from Tuya Cloud for {_elapsed(state.read_fail_since)} "
+        f"({state.read_fail_polls} polls). Possible causes: internet down, Tuya API "
+        "error / expired subscription or permission. Temperature is NOT being monitored."
+    )
+    if notifier.send_flex(
+        device, title, COLOR_OFFLINE, None, detail, online=False,
+        precautions=True, episode=_episode(device, "read"), phase="start",
+    ):
+        state.read_fail_notified = True
+        logger.log_event(device, None, title, detail)
+
+
+def process_read_ok(
+    device: Device, state: DeviceState, snapshot: DeviceSnapshot,
+    notifier: Notifier, logger: DataLogger,
+) -> None:
+    if not state.read_fail_notified:
+        state.read_fail_polls = 0
+        state.read_fail_since = None
+        return
+    title = f"{TAG_RECOVERED} DEVICE READABLE AGAIN"
+    detail = f"Data from Tuya Cloud is available again after {_elapsed(state.read_fail_since)}."
+    if notifier.send_flex(
+        device, title, COLOR_OK, snapshot.reading, detail, online=snapshot.online,
+        precautions=False, episode=_episode(device, "read"), phase="end",
+    ):
+        state.read_fail_polls = 0
+        state.read_fail_since = None
+        state.read_fail_notified = False
+        logger.log_event(device, snapshot.reading, title, detail)
+
+
+# ── online path ───────────────────────────────────────────────────────────────
 
 def _process_online(
     device, state, reading, notifier, limits, timing, logger, connectivity
@@ -136,6 +193,7 @@ def _process_online(
         return lambda: [setattr(state, key, value) for key, value in changes.items()]
 
     # Connectivity: back online after a notified outage
+    offline_started = state.offline_alert_since or state.offline_since
     state.offline_polls = 0
     if state.online is False:
         connectivity.append(ConnectivityChange(
@@ -146,89 +204,87 @@ def _process_online(
         state.online = True
         state.offline_since = None
 
+    # An OFFLINE alert was delivered earlier → announce the recovery
+    if state.offline_alert_since is not None:
+        events.append(_Event(
+            f"{TAG_RECOVERED} DEVICE ONLINE (offline since {_clock(offline_started)})",
+            COLOR_OK,
+            f"Connection restored after {_elapsed(offline_started)}.",
+            set_state(offline_alert_since=None),
+            precautions=False, episode=_episode(device, "offline"), phase="end",
+        ))
+
     logger.log_reading(device, reading, reading_status(reading, limits))
 
     range_text = f"Allowed range: {limits.temp_min:.1f}-{limits.temp_max:.1f} C"
     now = time.monotonic()
-    repeat_due = (now - state.last_status_sent) >= timing.alert_repeat_interval
-    started = datetime.now()
 
-    # ── Temperature too low ───────────────────────────────────────────────
-    if temperature < limits.temp_min:
-        if not state.temp_low_alert:
-            events.append(_Event(
-                f"TEMPERATURE TOO LOW (started {_clock(started)})", COLOR_LOW,
-                f"Temperature is below {limits.temp_min:.1f} C. {range_text}",
-                set_state(temp_low_alert=True, temp_low_since=started),
-                episode=_episode(device, "temp_low"), phase="start",
-            ))
-        elif repeat_due:
-            events.append(_Event(
-                f"{TAG_ONGOING} TEMPERATURE TOO LOW (started {_clock(state.temp_low_since)})",
-                COLOR_LOW,
-                f"Still below {limits.temp_min:.1f} C for {_elapsed(state.temp_low_since)}. "
-                f"{range_text}",
-                lambda: None,
-                episode=_episode(device, "temp_low"), phase="ongoing",
-            ))
-    elif state.temp_low_alert:
-        events.append(_Event(
-            f"{TAG_RECOVERED} TEMPERATURE LOW (started {_clock(state.temp_low_since)})", COLOR_OK,
-            f"Back above the minimum limit after {_elapsed(state.temp_low_since)}.",
-            set_state(temp_low_alert=False, temp_low_since=None),
-            precautions=False, episode=_episode(device, "temp_low"), phase="end",
-        ))
+    def repeat_due(kind: str) -> bool:
+        last = state.last_alert.get(kind)
+        return last is None or (now - last) >= timing.alert_repeat_interval
 
-    # ── Temperature too high ──────────────────────────────────────────────
-    if temperature > limits.temp_max:
-        if not state.temp_high_alert:
-            events.append(_Event(
-                f"TEMPERATURE TOO HIGH (started {_clock(started)})", COLOR_HIGH,
-                f"Temperature exceeds {limits.temp_max:.1f} C. {range_text}",
-                set_state(temp_high_alert=True, temp_high_since=started),
-                episode=_episode(device, "temp_high"), phase="start",
-            ))
-        elif repeat_due:
-            events.append(_Event(
-                f"{TAG_ONGOING} TEMPERATURE TOO HIGH (started {_clock(state.temp_high_since)})",
-                COLOR_HIGH,
-                f"Still above {limits.temp_max:.1f} C for {_elapsed(state.temp_high_since)}. "
-                f"{range_text}",
-                lambda: None,
-                episode=_episode(device, "temp_high"), phase="ongoing",
-            ))
-    elif state.temp_high_alert:
-        events.append(_Event(
-            f"{TAG_RECOVERED} TEMPERATURE HIGH (started {_clock(state.temp_high_since)})", COLOR_OK,
-            f"Back below the maximum limit after {_elapsed(state.temp_high_since)}.",
-            set_state(temp_high_alert=False, temp_high_since=None),
-            precautions=False, episode=_episode(device, "temp_high"), phase="end",
-        ))
+    def evaluate(
+        kind: str, violated: bool, alert_attr: str, since_attr: str, name: str, color: str,
+        start_detail: str, ongoing_detail: Callable[[str], str],
+        recover_name: str, recover_detail: Callable[[str], str],
+    ) -> None:
+        latched = getattr(state, alert_attr)
+        since = getattr(state, since_attr)
+        episode = _episode(device, kind)
+        if violated:
+            if not latched:
+                first_seen, count = state.pending.get(kind, (datetime.now(), 0))
+                state.pending[kind] = (first_seen, count + 1)
+                if count + 1 >= timing.alert_confirm_polls:
+                    def start_apply(first_seen=first_seen) -> None:
+                        setattr(state, alert_attr, True)
+                        setattr(state, since_attr, first_seen)
+                        state.pending.pop(kind, None)
+                    events.append(_Event(
+                        f"{name} (started {_clock(first_seen)})", color, start_detail,
+                        start_apply, episode=episode, phase="start", kind=kind,
+                    ))
+            elif repeat_due(kind):
+                events.append(_Event(
+                    f"{TAG_ONGOING} {name} (started {_clock(since)})", color,
+                    ongoing_detail(_elapsed(since)), lambda: None,
+                    episode=episode, phase="ongoing", kind=kind,
+                ))
+        else:
+            state.pending.pop(kind, None)  # a short blip that never latched: forget it
+            if latched:
+                events.append(_Event(
+                    f"{TAG_RECOVERED} {recover_name} (started {_clock(since)})", COLOR_OK,
+                    recover_detail(_elapsed(since)),
+                    set_state(**{alert_attr: False, since_attr: None}),
+                    precautions=False, episode=episode, phase="end", kind=kind,
+                ))
 
-    # ── Humidity too high ─────────────────────────────────────────────────
-    if humidity > limits.hum_limit:
-        if not state.hum_alert:
-            events.append(_Event(
-                f"HUMIDITY TOO HIGH (started {_clock(started)})", COLOR_HUMIDITY,
-                f"Humidity exceeds the limit of {limits.hum_limit:.1f} %.",
-                set_state(hum_alert=True, hum_since=started),
-                episode=_episode(device, "hum"), phase="start",
-            ))
-        elif repeat_due:
-            events.append(_Event(
-                f"{TAG_ONGOING} HUMIDITY TOO HIGH (started {_clock(state.hum_since)})",
-                COLOR_HUMIDITY,
-                f"Still above {limits.hum_limit:.1f} % for {_elapsed(state.hum_since)}.",
-                lambda: None,
-                episode=_episode(device, "hum"), phase="ongoing",
-            ))
-    elif state.hum_alert:
-        events.append(_Event(
-            f"{TAG_RECOVERED} HUMIDITY HIGH (started {_clock(state.hum_since)})", COLOR_OK,
-            f"Back to the normal range after {_elapsed(state.hum_since)}.",
-            set_state(hum_alert=False, hum_since=None),
-            precautions=False, episode=_episode(device, "hum"), phase="end",
-        ))
+    # Order: temp low → temp high → humidity
+    evaluate(
+        "temp_low", temperature < limits.temp_min, "temp_low_alert", "temp_low_since",
+        "TEMPERATURE TOO LOW", COLOR_LOW,
+        f"Temperature is below {limits.temp_min:.1f} C. {range_text}",
+        lambda el: f"Still below {limits.temp_min:.1f} C for {el}. {range_text}",
+        "TEMPERATURE LOW",
+        lambda el: f"Back above the minimum limit after {el}.",
+    )
+    evaluate(
+        "temp_high", temperature > limits.temp_max, "temp_high_alert", "temp_high_since",
+        "TEMPERATURE TOO HIGH", COLOR_HIGH,
+        f"Temperature exceeds {limits.temp_max:.1f} C. {range_text}",
+        lambda el: f"Still above {limits.temp_max:.1f} C for {el}. {range_text}",
+        "TEMPERATURE HIGH",
+        lambda el: f"Back below the maximum limit after {el}.",
+    )
+    evaluate(
+        "hum", humidity > limits.hum_limit, "hum_alert", "hum_since",
+        "HUMIDITY TOO HIGH", COLOR_HUMIDITY,
+        f"Humidity exceeds the limit of {limits.hum_limit:.1f} %.",
+        lambda el: f"Still above {limits.hum_limit:.1f} % for {el}.",
+        "HUMIDITY HIGH",
+        lambda el: f"Back to the normal range after {el}.",
+    )
 
     def deliver(event: _Event) -> bool:
         if not notifier.send_flex(
@@ -238,15 +294,14 @@ def _process_online(
             return False
         event.apply()
         logger.log_event(device, reading, event.title, event.detail)
-        state.last_status_sent = time.monotonic()
+        if event.kind:
+            state.last_alert[event.kind] = time.monotonic()
         return True
 
-    # Send one message per event (order: temp low → temp high → humidity)
     for event in events:
         deliver(event)
 
     # Periodic status report: only while the device is inside its limits.
-    # Uses its own timer (last_report_sent), so repeat alerts are unaffected.
     in_range = (
         limits.temp_min <= temperature <= limits.temp_max
         and humidity <= limits.hum_limit
@@ -263,7 +318,11 @@ def _process_online(
             logger.log_event(device, reading, "STATUS REPORT", detail)
 
 
-def _process_offline(device, state, timing, logger, connectivity, offline_reminder) -> None:
+# ── offline path ──────────────────────────────────────────────────────────────
+
+def _process_offline(
+    device, state, notifier, timing, logger, connectivity, offline_reminder
+) -> None:
     if state.offline_since is None:
         state.offline_since = datetime.now()
     state.offline_polls += 1
@@ -295,6 +354,25 @@ def _process_offline(device, state, timing, logger, connectivity, offline_remind
             ConnectivityChange(device, False, went_offline, event="DEVICE OFFLINE")
         )
         return
+
+    # Long outage → one real notification (short blips stay silent).
+    if (
+        timing.offline_alert_after > 0
+        and state.offline_alert_since is None
+        and (datetime.now() - state.offline_since).total_seconds() >= timing.offline_alert_after
+    ):
+        offline_since = state.offline_since
+        title = f"DEVICE OFFLINE (since {_clock(offline_since)})"
+        detail = (
+            f"No signal from the sensor for {_elapsed(offline_since)}. Check power, Wi-Fi "
+            "and the sensor battery. Temperature is NOT being monitored."
+        )
+        if notifier.send_flex(
+            device, title, COLOR_OFFLINE, None, detail, online=False,
+            precautions=True, episode=_episode(device, "offline"), phase="start",
+        ):
+            state.offline_alert_since = offline_since
+            logger.log_event(device, None, title, detail)
 
     # Periodic offline reminder (shared timer)
     if time.monotonic() - offline_reminder[0] >= timing.status_interval:

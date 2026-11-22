@@ -5,6 +5,9 @@ import logging.handlers
 import sys
 from pathlib import Path
 
+BASE_DIR = Path(__file__).resolve().parent  # logs / lock / data never depend on the CWD
+LOG_DIR = BASE_DIR / "log"
+
 
 # monitor.log keeps: startup success and errors/warnings.
 # Alert notifications, status reports and routine readings are dropped from the file only.
@@ -14,6 +17,8 @@ _STARTUP_MARKERS = (
     "connected successfully!",
     "reconnected successfully!",
     "multi-device monitoring started",
+    "alarm state restored",
+    "heartbeat recovered",
     "google sheets connected",
     "apps script connected",
     "recovered",
@@ -25,7 +30,8 @@ _ERROR_MARKERS = (
     "error", "failed", "unavailable", "unable", "invalid", "incomplete",
     "missing", "not found", "unauthorized", "no devices readable", "dropping",
     "could not", "timed out", "timeout", "exception", "refused", "traceback",
-    "connection lost", "retry in",
+    "connection lost", "retry in", "cannot read", "another monitor instance",
+    "spool",
 )
 
 
@@ -85,14 +91,14 @@ def _setup_logging() -> None:
     the console AND the log file so nothing is lost either way.
     """
     try:
-        Path("log").mkdir(exist_ok=True)
+        LOG_DIR.mkdir(exist_ok=True)
     except OSError as exc:
         # Can't create log dir (permissions?); fall back to whatever stdout we have.
         print(f"WARNING: could not create log directory: {exc}", file=sys.stderr)
         return
 
     file_handler = logging.handlers.RotatingFileHandler(
-        "log/monitor.log",
+        str(LOG_DIR / "monitor.log"),
         maxBytes=10 * 1024 * 1024,  # 10 MB per file
         backupCount=5,
         encoding="utf-8",
@@ -134,6 +140,13 @@ def main() -> int:
 
     from app.config import load_settings
     from app.monitor import run
+    from app.singleton import acquire_lock
+
+    # Keep a reference for the whole run: the lock is released when the process exits.
+    instance_lock = acquire_lock(BASE_DIR / "data" / "monitor.lock")
+    if instance_lock is None:
+        logging.error("Another monitor instance is already running - exiting.")
+        return 2
 
     try:
         settings = load_settings()

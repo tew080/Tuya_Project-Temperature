@@ -1,10 +1,18 @@
-"""Backend-independent data logging: buffering, throttling, retry, idempotent batches."""
+"""Backend-independent data logging: local spool, throttling, retry, idempotent batches.
+
+Every record is first written to a local SQLite file (data/spool.db) and only marked
+"sent" after the backend confirmed the batch. A crash, reboot or a long Sheets outage
+therefore loses nothing, and the file is a permanent local copy of all readings/events
+(export with export_spool.py).
+"""
 from __future__ import annotations
 
+import json
+import sqlite3
 import time
 import uuid
-from collections import deque
-from datetime import datetime
+from datetime import datetime, timedelta
+from pathlib import Path
 from typing import TYPE_CHECKING, Sequence
 
 from .models import Device, Reading
@@ -16,8 +24,83 @@ READINGS = "readings"
 EVENTS = "events"
 
 RETRY_DELAY = 60     # seconds between reconnect / flush retries
-MAX_BUFFER = 5000    # records kept in memory per kind during an outage
-MAX_BATCH = 1000     # records per request
+MAX_BATCH = 1000     # records per request (Apps Script MAX_ROWS must be >= this)
+MAX_BATCHES_PER_FLUSH = 3  # per kind and cycle: a big backlog drains over several cycles
+
+SPOOL_PATH = Path(__file__).resolve().parent.parent / "data" / "spool.db"
+KEEP_SENT_DAYS = 400         # confirmed records older than this are purged from the spool
+PURGE_EVERY = 6 * 3600       # seconds between purge runs
+
+
+class _Spool:
+    """Durable FIFO queue of records, per kind, with stable batch IDs."""
+
+    def __init__(self, path: Path) -> None:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self._db = sqlite3.connect(str(path), timeout=10)
+            self._db.execute("PRAGMA journal_mode=WAL")
+        except (OSError, sqlite3.Error) as error:
+            print(f"Local spool unavailable ({error}); records are kept in memory only")
+            self._db = sqlite3.connect(":memory:")
+        self._db.execute(
+            "CREATE TABLE IF NOT EXISTS records ("
+            " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            " kind TEXT NOT NULL, payload TEXT NOT NULL, created TEXT NOT NULL,"
+            " batch_id TEXT, sent INTEGER NOT NULL DEFAULT 0)"
+        )
+        self._db.execute("CREATE INDEX IF NOT EXISTS idx_pending ON records (sent, kind)")
+        self._db.commit()
+
+    def add(self, kind: str, record: dict) -> None:
+        payload = json.dumps({**record, "ts": record["ts"].isoformat()})
+        self._db.execute(
+            "INSERT INTO records (kind, payload, created) VALUES (?, ?, ?)",
+            (kind, payload, datetime.now().isoformat(timespec="seconds")),
+        )
+        self._db.commit()
+
+    def pending(self) -> int:
+        return self._db.execute("SELECT COUNT(*) FROM records WHERE sent = 0").fetchone()[0]
+
+    def next_batch(self, kind: str, limit: int) -> tuple[str, list[dict]] | None:
+        """The unconfirmed batch of this kind (same ID as before, so the backend can
+        deduplicate a retry), or a new one built from the oldest unsent records."""
+        row = self._db.execute(
+            "SELECT batch_id FROM records WHERE sent = 0 AND kind = ? AND batch_id IS NOT NULL"
+            " ORDER BY id LIMIT 1", (kind,),
+        ).fetchone()
+        if row:
+            batch_id = row[0]
+        else:
+            batch_id = uuid.uuid4().hex
+            cursor = self._db.execute(
+                "UPDATE records SET batch_id = ? WHERE id IN ("
+                " SELECT id FROM records WHERE sent = 0 AND kind = ? AND batch_id IS NULL"
+                " ORDER BY id LIMIT ?)", (batch_id, kind, limit),
+            )
+            self._db.commit()
+            if cursor.rowcount == 0:
+                return None
+        rows = self._db.execute(
+            "SELECT payload FROM records WHERE batch_id = ? AND sent = 0 ORDER BY id",
+            (batch_id,),
+        ).fetchall()
+        records = []
+        for (payload,) in rows:
+            record = json.loads(payload)
+            record["ts"] = datetime.fromisoformat(record["ts"])
+            records.append(record)
+        return batch_id, records
+
+    def mark_sent(self, batch_id: str) -> None:
+        self._db.execute("UPDATE records SET sent = 1 WHERE batch_id = ?", (batch_id,))
+        self._db.commit()
+
+    def purge(self) -> None:
+        cutoff = (datetime.now() - timedelta(days=KEEP_SENT_DAYS)).isoformat(timespec="seconds")
+        self._db.execute("DELETE FROM records WHERE sent = 1 AND created < ?", (cutoff,))
+        self._db.commit()
 
 
 class DataLogger:
@@ -33,23 +116,25 @@ class DataLogger:
 
 
 class BufferedLogger(DataLogger):
-    """Buffers records, flushes once per cycle, never raises, retries with backoff.
+    """Spools records to disk, flushes once per cycle, never raises, retries with backoff.
 
-    A batch keeps a stable ID until the backend confirms it, so a backend that
-    deduplicates by batch ID (Apps Script) cannot write the same rows twice.
+    A batch keeps a stable ID (also across restarts) until the backend confirms it, so
+    a backend that deduplicates by batch ID (Apps Script) cannot write the same rows twice.
     Subclasses implement _connect() and _send(); both raise on failure.
     """
 
     NAME = "Data logging"
 
-    def __init__(self, devices: Sequence[Device], log_interval: int) -> None:
+    def __init__(
+        self, devices: Sequence[Device], log_interval: int, spool_path: Path = SPOOL_PATH
+    ) -> None:
         self._devices = tuple(devices)
         self._log_interval = log_interval
-        self._buffers: dict[str, deque[dict]] = {
-            READINGS: deque(maxlen=MAX_BUFFER),
-            EVENTS: deque(maxlen=MAX_BUFFER),
-        }
-        self._inflight: dict[str, tuple[str, list[dict]]] = {}
+        self._spool = _Spool(Path(spool_path))
+        backlog = self._spool.pending()
+        if backlog:
+            print(f"Local spool: {backlog} unsent record(s) from a previous run will be sent")
+        self._last_purge = time.monotonic()
         self._last_logged: dict[str, tuple[float, str]] = {}
         self._ready = False
         self._next_attempt = 0.0
@@ -71,10 +156,6 @@ class BufferedLogger(DataLogger):
 
         Throttled to log_interval per device; logs immediately on first reading
         or whenever the device's status changes (OK → TEMP HIGH, OFFLINE → OK, etc.)
-
-        [FIX] ลบ _force_full_cycle ออก: logic เดิมตั้งใจให้ device ที่เปลี่ยน
-        status บังคับ device อื่นๆ log พร้อมกัน แต่ไม่ทำงานจริงเพราะ flag ถูก
-        set หลัง must_log check แล้ว ซึ่ง device ที่ผ่านไปก่อนไม่มีทางรู้
         """
         now = time.monotonic()
         last = self._last_logged.get(device.id)
@@ -111,7 +192,8 @@ class BufferedLogger(DataLogger):
 
     def flush(self) -> None:
         """Send pending records. Never raises."""
-        if not (any(self._buffers.values()) or self._inflight):
+        self._maybe_purge()
+        if self._spool_pending() == 0:
             return
         if time.monotonic() < self._next_attempt:
             return
@@ -131,23 +213,35 @@ class BufferedLogger(DataLogger):
 
     # ── internals ─────────────────────────────────────────────────────────
     def _push(self, kind: str, record: dict) -> None:
-        buffer = self._buffers[kind]
-        if len(buffer) == buffer.maxlen:
-            print(f"{self.NAME} buffer full: dropping oldest {kind} record.")
-        buffer.append(record)
+        try:
+            self._spool.add(kind, record)
+        except sqlite3.Error as error:
+            print(f"Local spool write failed, record lost ({kind}): {error}")
+
+    def _spool_pending(self) -> int:
+        try:
+            return self._spool.pending()
+        except sqlite3.Error as error:
+            print(f"Local spool read failed: {error}")
+            return 0
+
+    def _maybe_purge(self) -> None:
+        if time.monotonic() - self._last_purge < PURGE_EVERY:
+            return
+        self._last_purge = time.monotonic()
+        try:
+            self._spool.purge()
+        except sqlite3.Error as error:
+            print(f"Local spool purge failed: {error}")
 
     def _flush_kind(self, kind: str) -> None:
-        buffer = self._buffers[kind]
-        while True:
-            batch = self._inflight.get(kind)
+        for _ in range(MAX_BATCHES_PER_FLUSH):
+            batch = self._spool.next_batch(kind, MAX_BATCH)
             if batch is None:
-                if not buffer:
-                    return
-                count = min(len(buffer), MAX_BATCH)
-                batch = (uuid.uuid4().hex, [buffer.popleft() for _ in range(count)])
-                self._inflight[kind] = batch
-            self._send(kind, batch[1], batch[0])
-            del self._inflight[kind]  # only after a confirmed write
+                return
+            batch_id, records = batch
+            self._send(kind, records, batch_id)
+            self._spool.mark_sent(batch_id)  # only after a confirmed write
 
     def _ensure_ready(self) -> bool:
         if self._ready:

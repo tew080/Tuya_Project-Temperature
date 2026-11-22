@@ -1,11 +1,50 @@
 """Tuya Cloud access: connect, read online status and T307 temperature/humidity."""
 from __future__ import annotations
 
+import threading
+import time
+
 from tuya_connector import TuyaOpenAPI
 
 from .models import DeviceSnapshot, Reading
 
 TOKEN_INVALID_CODE = 1010
+CALL_TIMEOUT = 30          # seconds; tuya_connector sets no timeout of its own
+RECONNECT_COOLDOWN = 30    # seconds between automatic reconnect attempts
+NETWORK_DOWN_HOLD = 15     # after a failed call, further calls fail fast for this long
+
+# Physically plausible values for a T307 sensor; anything else is a glitch.
+TEMP_VALID = (-40.0, 100.0)   # °C
+HUM_VALID = (0.0, 100.0)      # %RH
+
+
+def _run_with_timeout(fn, timeout: float, label: str):
+    """Run a blocking library call in a daemon thread so a hung connection can never
+    freeze the monitor. A call that hangs is abandoned (its thread ends on its own)."""
+    box: dict = {}
+
+    def target() -> None:
+        try:
+            box["value"] = fn()
+        except Exception as error:  # re-raised in the caller
+            box["error"] = error
+
+    thread = threading.Thread(target=target, daemon=True, name=f"tuya-{label}")
+    thread.start()
+    thread.join(timeout)
+    if thread.is_alive():
+        raise TimeoutError(f"Tuya {label} timed out after {timeout:.0f}s")
+    if "error" in box:
+        raise box["error"]
+    return box.get("value")
+
+
+def _connect_ok(api, response) -> bool:
+    """True only when a token was really obtained (connect() itself does not raise)."""
+    if isinstance(response, dict):
+        return response.get("success") is True
+    token_info = getattr(api, "token_info", None)
+    return bool(getattr(token_info, "access_token", None))
 
 
 class TuyaClient:
@@ -14,26 +53,44 @@ class TuyaClient:
         self._endpoint = endpoint
         self._access_id = access_id
         self._access_secret = access_secret
+        self._last_reconnect = float("-inf")
+        self._down_until = 0.0  # circuit breaker: monotonic time until calls fail fast
 
-    def connect(self) -> None:
-        self._api.connect()
+    def connect(self) -> bool:
+        """Return True only when Tuya accepted the credentials."""
+        try:
+            response = _run_with_timeout(self._api.connect, CALL_TIMEOUT, "connect")
+            if _connect_ok(self._api, response):
+                return True
+            print("Tuya connect failed:", response)
+        except Exception as error:
+            print(f"Tuya connect failed: {error!r}")
+        return False
 
-    def reconnect(self) -> bool:
+    def reconnect(self, force: bool = False) -> bool:
         """Reconnect to Tuya Cloud after a network drop or token expiry.
 
-        [FIX] สร้าง TuyaOpenAPI ใหม่ใน local variable ก่อน; swap self._api เฉพาะเมื่อ
-        connect() สำเร็จ ป้องกันกรณีที่ connect() ล้มเหลวแล้ว self._api กลายเป็น
-        object ที่ใช้ไม่ได้ ทำให้ทุก read หลังจากนั้น fail เงียบๆ ทั้งหมด
+        A fresh TuyaOpenAPI is built first and swapped in only when connect() really
+        succeeded, so a failed attempt never leaves self._api unusable.
+        Automatic attempts are rate limited (RECONNECT_COOLDOWN) so a long outage with
+        many devices does not turn into a storm of 30 s timeouts.
         """
+        if not force and time.monotonic() - self._last_reconnect < RECONNECT_COOLDOWN:
+            return False
+        self._last_reconnect = time.monotonic()
         try:
             print("Attempting to reconnect to Tuya Cloud...")
             new_api = TuyaOpenAPI(self._endpoint, self._access_id, self._access_secret)
-            new_api.connect()
-            self._api = new_api  # swap หลังจาก connect สำเร็จเท่านั้น
+            response = _run_with_timeout(new_api.connect, CALL_TIMEOUT, "connect")
+            if not _connect_ok(new_api, response):
+                print("Tuya reconnect failed:", response)
+                return False
+            self._api = new_api
+            self._down_until = 0.0
             print("Tuya reconnected successfully!")
             return True
         except Exception as error:
-            print(f"Tuya reconnect failed: {error}")
+            print(f"Tuya reconnect failed: {error!r}")
             return False
 
     def read_device(self, device_id: str) -> DeviceSnapshot | None:
@@ -71,29 +128,41 @@ class TuyaClient:
 
     # ── internals ─────────────────────────────────────────────────────────
 
-    def _get(self, path: str, device_id: str) -> dict | None:
-        """GET from the Tuya API, with one automatic reconnect + retry on
-        network failure or token expiry.
+    def _call(self, path: str):
+        """One GET with a hard timeout. Any exception becomes None (= network failure).
 
-        [FIX] เงื่อนไข reconnect แคบลง: reconnect เฉพาะเมื่อ response เป็น None
-        (network fail) หรือ code == 1010 (token หมดอายุ) เท่านั้น
-        กรณีอื่น เช่น permission denied (1106), device ID ผิด, rate limit
-        ไม่ reconnect เพราะการ reconnect ไม่ช่วยและสร้าง connection churn
+        Circuit breaker: when the network is silently dropping packets every call would
+        wait the full timeout (10 devices x 30 s). After one failure the following calls
+        return None immediately, so a dead network costs one timeout per cycle, not ten.
         """
-        response = self._api.get(path, {})
+        if time.monotonic() < self._down_until:
+            return None
+        try:
+            return _run_with_timeout(lambda: self._api.get(path, {}), CALL_TIMEOUT, "request")
+        except Exception as error:
+            print(f"Tuya request failed [{path}]: {error!r}")
+            self._down_until = time.monotonic() + NETWORK_DOWN_HOLD
+            return None
+
+    def _get(self, path: str, device_id: str) -> dict | None:
+        """GET from the Tuya API, with one automatic reconnect + retry on network
+        failure, timeout or token expiry (code 1010). Other errors (permission,
+        wrong device ID, rate limit, expired subscription) do not reconnect:
+        it would not help and only causes connection churn.
+        """
+        response = self._call(path)
 
         if not response or not response.get("success"):
             print(f"Tuya API Error [{device_id}]:", response)
 
             should_reconnect = (
-                response is None                           # network / connection lost
-                or response.get("code") == TOKEN_INVALID_CODE  # token expired
+                response is None
+                or response.get("code") == TOKEN_INVALID_CODE
             )
-            if should_reconnect:
-                if self.reconnect():
-                    response = self._api.get(path, {})
-                    if response and response.get("success"):
-                        return response
+            if should_reconnect and self.reconnect():
+                response = self._call(path)
+                if response and response.get("success"):
+                    return response
 
             print(f"Unable to read device [{device_id}].")
             return None
@@ -116,7 +185,18 @@ class TuyaClient:
             return None
 
         try:
-            return Reading(float(temp) / 10.0, float(hum) / 10.0)
+            temperature, humidity = float(temp) / 10.0, float(hum) / 10.0
         except (TypeError, ValueError) as error:
             print(f"Invalid sensor values [{device_id}]:", error)
             return None
+
+        if not (
+            TEMP_VALID[0] <= temperature <= TEMP_VALID[1]
+            and HUM_VALID[0] <= humidity <= HUM_VALID[1]
+        ):
+            print(
+                f"Invalid sensor values [{device_id}]: out of physical range "
+                f"({temperature:.1f} C, {humidity:.1f} %)"
+            )
+            return None
+        return Reading(temperature, humidity)

@@ -29,6 +29,9 @@ class Timing:
     alert_repeat_interval: int = 5 * 60  # re-alert while still out of range (seconds)
     offline_confirm_polls: int = 2  # consecutive offline polls before an OFFLINE alert
     report_interval: int = 6 * 60 * 60  # periodic status report for normal devices (seconds)
+    offline_alert_after: int = 15 * 60  # sensor offline this long -> one real alert (0 = never)
+    read_fail_alert_polls: int = 5      # consecutive failed API reads before a CANNOT READ alert
+    alert_confirm_polls: int = 1        # consecutive out-of-range polls before the first alert
 
 @dataclass(frozen=True)
 class DataLogConfig:
@@ -54,6 +57,8 @@ class Settings:
     telegram_token: str | None = None
     telegram_chat_id: str | None = None
     telegram_thread_id: int | None = None
+    heartbeat_url: str | None = None    # external dead-man's-switch ping URL (optional)
+    heartbeat_interval: int = 300
 
 
 def _load_device_thresholds(number: int, base: Thresholds) -> Thresholds | None:
@@ -208,6 +213,13 @@ def _positive(key: str, default: int) -> int:
     return value
 
 
+def _non_negative(key: str, default: int) -> int:
+    value = _env_number(key, default, int)
+    if value < 0:
+        raise ValueError(f"{key} must be 0 or greater")
+    return value
+
+
 def _load_thresholds() -> Thresholds:
     """Global limits. Defaults live in Thresholds; .env keys override them."""
     base = Thresholds()
@@ -232,6 +244,9 @@ def _load_timing() -> Timing:
         alert_repeat_interval=_positive("ALERT_REPEAT_INTERVAL", base.alert_repeat_interval),
         offline_confirm_polls=_positive("OFFLINE_CONFIRM_POLLS", base.offline_confirm_polls),
         report_interval=_positive("REPORT_INTERVAL", base.report_interval),
+        offline_alert_after=_non_negative("OFFLINE_ALERT_AFTER", base.offline_alert_after),
+        read_fail_alert_polls=_positive("READ_FAIL_ALERT_POLLS", base.read_fail_alert_polls),
+        alert_confirm_polls=_positive("ALERT_CONFIRM_POLLS", base.alert_confirm_polls),
     )
 
 
@@ -257,6 +272,13 @@ def _load_thread_id() -> int | None:
     if value <= 0:
         raise ValueError("TELEGRAM_MESSAGE_THREAD_ID must be greater than 0")
     return value
+
+
+def _load_heartbeat_url() -> str | None:
+    url = _env("HEARTBEAT_URL")
+    if url is not None and not url.lower().startswith(("https://", "http://")):
+        raise ValueError("HEARTBEAT_URL must start with https:// (or http://)")
+    return url
 
 
 def load_settings() -> Settings:
@@ -297,4 +319,6 @@ def load_settings() -> Settings:
         telegram_token=telegram[0] if telegram else None,
         telegram_chat_id=telegram[1] if telegram else None,
         telegram_thread_id=_load_thread_id(),
+        heartbeat_url=_load_heartbeat_url(),
+        heartbeat_interval=_positive("HEARTBEAT_INTERVAL", Settings.heartbeat_interval),
     )
