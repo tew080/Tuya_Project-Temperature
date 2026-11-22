@@ -16,8 +16,9 @@ tuya_monitor/
 ├── requirements.txt         # requests, python-dotenv, tuya-connector-python
 ├── .env                     # Your settings and secrets (git-ignored, create it yourself)
 ├── .gitignore
-├── scrip.gs                 # Google Apps Script source (paste into the Sheet's Apps Script editor)
-├── appsscript.json          # Apps Script manifest (time zone)
+├── apps_script/
+│   ├── scrip.gs             # Google Apps Script source (paste into the Sheet's Apps Script editor)
+│   └── appsscript.json      # Apps Script manifest (time zone)
 ├── StartMonitor.bat         # Windows: start the monitor
 ├── StopMonitor.bat          # Windows: stop the monitor (graceful, via stop.flag)
 ├── stop.flag                # Temporary: created by StopMonitor.bat, removed by the program

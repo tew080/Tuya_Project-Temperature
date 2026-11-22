@@ -16,12 +16,13 @@ tuya_monitor/
 ├── requirements.txt         # requests, python-dotenv, tuya-connector-python
 ├── .env                     # ค่าตั้งและความลับของคุณ (ไม่ขึ้น git, สร้างเอง)
 ├── .gitignore
-├── scrip.gs                 # ซอร์ส Google Apps Script (วางในตัวแก้ไข Apps Script ของชีต)
-├── appsscript.json          # manifest ของ Apps Script (time zone)
-├── StartMonitor.bat         # Windows: เริ่มโปรแกรม
-├── StopMonitor.bat          # Windows: หยุดโปรแกรม (แบบ graceful ผ่าน stop.flag)
-├── stop.flag                # ไฟล์ชั่วคราว: StopMonitor.bat สร้าง, โปรแกรมลบเอง
-├── log/                     # สร้างอัตโนมัติ
+├── apps_script/
+│   ├── scrip.gs             # Google Apps Script source (paste into the Sheet's Apps Script editor)
+│   └── appsscript.json      # Apps Script manifest (time zone)
+├── StartMonitor.bat         # Windows: start the monitor
+├── StopMonitor.bat          # Windows: stop the monitor (graceful, via stop.flag)
+├── stop.flag                # Temporary: created by StopMonitor.bat, removed by the program
+├── log/                     # Created automatically
 │   ├── monitor.log          # log ของโปรแกรม (หมุนเวียนไฟล์ 10 MB x 5 ไฟล์, เก็บเฉพาะบรรทัดสำคัญ)
 │   ├── Start_bot_log.txt    # บรรทัด START ที่ StartMonitor.bat บันทึก
 │   └── Stop_bot_log.txt     # บรรทัด STOP ที่ StopMonitor.bat บันทึก
