@@ -1,11 +1,12 @@
 """Alert / recovery / connectivity state machine, per device.
 
 Behaviour:
-- First time a value goes out of range → send [NEW] alert + set latch and start time
+- First time a value goes out of range → alert (phase "start"), sets latch and start time
 - While still out of range → [ONGOING] re-alert every `timing.alert_repeat_interval` (default 5 min)
-  with how long it has lasted
-- When value returns to normal → [RECOVERED] message with the total duration + clear latch
-- Periodic STATUS REPORT for devices inside their limits (own timer)
+  with how long the alarm has lasted (phase "ongoing")
+- When value returns to normal → [RECOVERED] message with the total duration (phase "end")
+- Each alarm is an "episode"; notifiers use it to thread start/ongoing/recovered messages
+- Periodic STATUS REPORT for devices inside their limits (own timer, phase "single")
 - Offline handling remains silent in the chat (only Events log)
 """
 from __future__ import annotations
@@ -29,7 +30,6 @@ COLOR_OFFLINE = "#475467"
 TS_FORMAT = "%Y-%m-%d %H:%M:%S"
 STATUS_OFFLINE = "OFFLINE"
 
-TAG_NEW = "[NEW]"
 TAG_ONGOING = "[ONGOING]"
 TAG_RECOVERED = "[RECOVERED]"
 
@@ -54,7 +54,9 @@ class _Event:
     color: str
     detail: str
     apply: Callable[[], None]
-    precautions: bool = True  # False for recovery and status messages
+    precautions: bool = True      # False for recovery and status messages
+    episode: str | None = None    # alarm this message belongs to
+    phase: str = "single"         # start | ongoing | end | single
 
 
 def _clock(moment: datetime | None) -> str:
@@ -70,6 +72,10 @@ def _elapsed(since: datetime | None) -> str:
         return "less than 1 min"
     hours, minutes = divmod(minutes, 60)
     return f"{hours} h {minutes} min" if hours else f"{minutes} min"
+
+
+def _episode(device: Device, kind: str) -> str:
+    return f"{device.id}:{kind}"
 
 
 def reading_status(reading: Reading, limits: Thresholds) -> str:
@@ -151,93 +157,93 @@ def _process_online(
     if temperature < limits.temp_min:
         if not state.temp_low_alert:
             events.append(_Event(
-                f"{TAG_NEW} TEMPERATURE TOO LOW", COLOR_LOW,
-                f"Temperature is below {limits.temp_min:.1f} C. "
-                f"Started at {_clock(started)}. {range_text}",
+                f"TEMPERATURE TOO LOW (started {_clock(started)})", COLOR_LOW,
+                f"Temperature is below {limits.temp_min:.1f} C. {range_text}",
                 set_state(temp_low_alert=True, temp_low_since=started),
+                episode=_episode(device, "temp_low"), phase="start",
             ))
         elif repeat_due:
             events.append(_Event(
-                f"{TAG_ONGOING} TEMPERATURE TOO LOW", COLOR_LOW,
-                f"Still below {limits.temp_min:.1f} C for {_elapsed(state.temp_low_since)} "
-                f"(since {_clock(state.temp_low_since)}). {range_text}",
+                f"{TAG_ONGOING} TEMPERATURE TOO LOW (started {_clock(state.temp_low_since)})",
+                COLOR_LOW,
+                f"Still below {limits.temp_min:.1f} C for {_elapsed(state.temp_low_since)}. "
+                f"{range_text}",
                 lambda: None,
+                episode=_episode(device, "temp_low"), phase="ongoing",
             ))
     elif state.temp_low_alert:
         events.append(_Event(
-            f"{TAG_RECOVERED} TEMPERATURE LOW", COLOR_OK,
-            f"Back above the minimum limit after {_elapsed(state.temp_low_since)} "
-            f"(started {_clock(state.temp_low_since)}).",
+            f"{TAG_RECOVERED} TEMPERATURE LOW (started {_clock(state.temp_low_since)})", COLOR_OK,
+            f"Back above the minimum limit after {_elapsed(state.temp_low_since)}.",
             set_state(temp_low_alert=False, temp_low_since=None),
-            precautions=False,
+            precautions=False, episode=_episode(device, "temp_low"), phase="end",
         ))
 
     # ── Temperature too high ──────────────────────────────────────────────
     if temperature > limits.temp_max:
         if not state.temp_high_alert:
             events.append(_Event(
-                f"{TAG_NEW} TEMPERATURE TOO HIGH", COLOR_HIGH,
-                f"Temperature exceeds {limits.temp_max:.1f} C. "
-                f"Started at {_clock(started)}. {range_text}",
+                f"TEMPERATURE TOO HIGH (started {_clock(started)})", COLOR_HIGH,
+                f"Temperature exceeds {limits.temp_max:.1f} C. {range_text}",
                 set_state(temp_high_alert=True, temp_high_since=started),
+                episode=_episode(device, "temp_high"), phase="start",
             ))
         elif repeat_due:
             events.append(_Event(
-                f"{TAG_ONGOING} TEMPERATURE TOO HIGH", COLOR_HIGH,
-                f"Still above {limits.temp_max:.1f} C for {_elapsed(state.temp_high_since)} "
-                f"(since {_clock(state.temp_high_since)}). {range_text}",
+                f"{TAG_ONGOING} TEMPERATURE TOO HIGH (started {_clock(state.temp_high_since)})",
+                COLOR_HIGH,
+                f"Still above {limits.temp_max:.1f} C for {_elapsed(state.temp_high_since)}. "
+                f"{range_text}",
                 lambda: None,
+                episode=_episode(device, "temp_high"), phase="ongoing",
             ))
     elif state.temp_high_alert:
         events.append(_Event(
-            f"{TAG_RECOVERED} TEMPERATURE HIGH", COLOR_OK,
-            f"Back below the maximum limit after {_elapsed(state.temp_high_since)} "
-            f"(started {_clock(state.temp_high_since)}).",
+            f"{TAG_RECOVERED} TEMPERATURE HIGH (started {_clock(state.temp_high_since)})", COLOR_OK,
+            f"Back below the maximum limit after {_elapsed(state.temp_high_since)}.",
             set_state(temp_high_alert=False, temp_high_since=None),
-            precautions=False,
+            precautions=False, episode=_episode(device, "temp_high"), phase="end",
         ))
 
     # ── Humidity too high ─────────────────────────────────────────────────
     if humidity > limits.hum_limit:
         if not state.hum_alert:
             events.append(_Event(
-                f"{TAG_NEW} HUMIDITY TOO HIGH", COLOR_HUMIDITY,
-                f"Humidity exceeds the limit of {limits.hum_limit:.1f} %. "
-                f"Started at {_clock(started)}.",
+                f"HUMIDITY TOO HIGH (started {_clock(started)})", COLOR_HUMIDITY,
+                f"Humidity exceeds the limit of {limits.hum_limit:.1f} %.",
                 set_state(hum_alert=True, hum_since=started),
+                episode=_episode(device, "hum"), phase="start",
             ))
         elif repeat_due:
             events.append(_Event(
-                f"{TAG_ONGOING} HUMIDITY TOO HIGH", COLOR_HUMIDITY,
-                f"Still above {limits.hum_limit:.1f} % for {_elapsed(state.hum_since)} "
-                f"(since {_clock(state.hum_since)}).",
+                f"{TAG_ONGOING} HUMIDITY TOO HIGH (started {_clock(state.hum_since)})",
+                COLOR_HUMIDITY,
+                f"Still above {limits.hum_limit:.1f} % for {_elapsed(state.hum_since)}.",
                 lambda: None,
+                episode=_episode(device, "hum"), phase="ongoing",
             ))
     elif state.hum_alert:
         events.append(_Event(
-            f"{TAG_RECOVERED} HUMIDITY HIGH", COLOR_OK,
-            f"Back to the normal range after {_elapsed(state.hum_since)} "
-            f"(started {_clock(state.hum_since)}).",
+            f"{TAG_RECOVERED} HUMIDITY HIGH (started {_clock(state.hum_since)})", COLOR_OK,
+            f"Back to the normal range after {_elapsed(state.hum_since)}.",
             set_state(hum_alert=False, hum_since=None),
-            precautions=False,
+            precautions=False, episode=_episode(device, "hum"), phase="end",
         ))
 
-    def deliver(
-        title: str, color: str, detail: str, carried: list[_Event], precautions: bool
-    ) -> bool:
+    def deliver(event: _Event) -> bool:
         if not notifier.send_flex(
-            device, title, color, reading, detail, online=True, precautions=precautions
+            device, event.title, event.color, reading, event.detail, online=True,
+            precautions=event.precautions, episode=event.episode, phase=event.phase,
         ):
             return False
-        for event in carried:
-            event.apply()
-            logger.log_event(device, reading, event.title, event.detail)
+        event.apply()
+        logger.log_event(device, reading, event.title, event.detail)
         state.last_status_sent = time.monotonic()
         return True
 
     # Send one message per event (order: temp low → temp high → humidity)
     for event in events:
-        deliver(event.title, event.color, event.detail, [event], event.precautions)
+        deliver(event)
 
     # Periodic status report: only while the device is inside its limits.
     # Uses its own timer (last_report_sent), so repeat alerts are unaffected.
@@ -251,7 +257,7 @@ def _process_online(
             f"humidity limit {limits.hum_limit:.1f} %."
         )
         if notifier.send_flex(
-            device, "STATUS REPORT", COLOR_OK, reading, detail, online=True, precautions=False
+            device, "STATUS REPORT", COLOR_OK, reading, detail, online=True, precautions=False,
         ):
             state.last_report_sent = time.monotonic()
             logger.log_event(device, reading, "STATUS REPORT", detail)

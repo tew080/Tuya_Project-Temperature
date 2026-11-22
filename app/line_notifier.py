@@ -19,9 +19,9 @@ COLOR_OFFLINE = "#B42318"
 BRAND_HEADER = "T307 ENVIRONMENT MONITORING"
 PRECAUTIONS_TITLE = "📋 ข้อควรปฏิบัติ"
 PRECAUTION_LINES = (
-    "• [DEMO] ตรวจสอบและปรับอุณหภูมิให้อยู่ในช่วงที่กำหนด",
-    "• [DEMO] แจ้งเจ้าหน้าที่ทันทีหากพบค่าผิดปกติต่อเนื่อง",
-    "• [DEMO] บันทึกเหตุการณ์และดำเนินการตามขั้นตอนที่กำหนด",
+    "• ตรวจสอบและปรับอุณหภูมิให้อยู่ในช่วงที่กำหนด",
+    "• แจ้งเจ้าหน้าที่ทันทีหากพบค่าผิดปกติต่อเนื่อง",
+    "• บันทึกเหตุการณ์และดำเนินการตามขั้นตอนที่กำหนด",
 )
 FOOTER_TEXT = "Tuya T307 Monitoring System"
 
@@ -297,8 +297,10 @@ class LineNotifier:
         detail: str,
         online: bool = True,
         precautions: bool = True,
+        episode: str | None = None,
+        phase: str = "single",
     ) -> bool:
-        """Push a Flex Message. Return True only when LINE accepts it."""
+        """Push a Flex Message. episode/phase are accepted for the shared interface only." Return True only when LINE accepts it."""
         return self._push(
             build_flex_message(device, title, color, reading, detail, online, precautions),
             f"{device.name} | {title}",

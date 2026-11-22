@@ -95,6 +95,7 @@ class TelegramNotifier:
         self._thread_id = thread_id
         self._url = f"{TELEGRAM_API}/bot{token}/sendMessage"
         self._session = requests.Session()
+        self._anchors: dict[str, int] = {}  # alarm episode -> message_id of its start message
 
     def _redact(self, text: object) -> str:
         """Request errors embed the URL, which contains the bot token."""
@@ -109,8 +110,15 @@ class TelegramNotifier:
         detail: str,
         online: bool = True,
         precautions: bool = True,
+        episode: str | None = None,
+        phase: str = "single",
     ) -> bool:
-        """Send one message. Return True only when Telegram accepts it."""
+        """Send one message. Return True only when Telegram accepts it.
+
+        phase "start" remembers the message for `episode`; "ongoing" and "end"
+        reply to it, and "end" forgets it. Without a remembered message the
+        text is sent as a plain message (e.g. after a restart).
+        """
         payload: dict = {
             "chat_id": self._chat_id,
             "text": build_message(device, title, color, reading, detail, online, precautions),
@@ -119,15 +127,31 @@ class TelegramNotifier:
         }
         if self._thread_id is not None:
             payload["message_thread_id"] = self._thread_id
-        return self._post(payload, f"{device.name} | {title}")
 
-    def _post(self, payload: dict, label: str) -> bool:
+        anchor = None
+        if episode and phase in ("ongoing", "end"):
+            anchor = self._anchors.get(episode)
+        if anchor is not None:
+            payload["reply_to_message_id"] = anchor
+            # Still send if the original message was deleted.
+            payload["allow_sending_without_reply"] = True
+
+        accepted, message_id = self._post(payload, f"{device.name} | {title}")
+        if accepted and episode:
+            if phase == "start" and message_id is not None:
+                self._anchors[episode] = message_id
+            elif phase == "end":
+                self._anchors.pop(episode, None)
+        return accepted
+
+    def _post(self, payload: dict, label: str) -> tuple[bool, int | None]:
+        """Return (accepted, message_id). message_id is None when unknown or rejected."""
         for attempt in range(2):
             try:
                 response = self._session.post(self._url, json=payload, timeout=REQUEST_TIMEOUT)
             except requests.RequestException as error:
                 print(f"Telegram Connection Error [{label}]:", self._redact(error))
-                return False
+                return False, None
 
             try:
                 body = response.json()
@@ -136,7 +160,8 @@ class TelegramNotifier:
 
             if response.status_code == 200 and body.get("ok") is True:
                 print(f"Telegram notification sent: {label}")
-                return True
+                message_id = (body.get("result") or {}).get("message_id")
+                return True, message_id if isinstance(message_id, int) else None
 
             retry_after = (body.get("parameters") or {}).get("retry_after")
             if (
@@ -153,5 +178,5 @@ class TelegramNotifier:
                 response.status_code,
                 self._redact(response.text[:300]),
             )
-            return False
-        return False
+            return False, None
+        return False, None
