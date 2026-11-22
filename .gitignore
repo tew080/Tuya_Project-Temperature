@@ -9,3 +9,11 @@ app/__pycache__/line_notifier.cpython-315.pyc
 app/__pycache__/data_logger.cpython-315.pyc
 app/__pycache__/monitor.cpython-315.pyc
 app/__pycache__/sheets_logger.cpython-315.pyc
+data/monitor.lock
+data/spool.db
+data/state.json
+data/spool.db-wal
+data/spool.db-shm
+log/monitor.log
+log/Start_bot_log.txt
+log/Stop_bot_log.txt
