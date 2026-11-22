@@ -56,9 +56,9 @@ class Settings:
     telegram_thread_id: int | None = None
 
 
-def _load_device_thresholds(number: int) -> Thresholds | None:
+def _load_device_thresholds(number: int, base: Thresholds) -> Thresholds | None:
     """Optional per-device limits, e.g. TUYA_TEMP_MIN_2 (for TUYA_DEVICE_ID_2).
-    Keys that are not set keep the global defaults; None means no overrides."""
+    Keys that are not set keep the global limits (`base`); None means no overrides."""
     keys = {
         "temp_min": f"TUYA_TEMP_MIN_{number}",
         "temp_max": f"TUYA_TEMP_MAX_{number}",
@@ -79,7 +79,7 @@ def _load_device_thresholds(number: int) -> Thresholds | None:
 
     if not overrides:
         return None
-    limits = replace(Thresholds(), **overrides)
+    limits = replace(base, **overrides)
     if not 0 <= limits.hum_limit <= 100:
         raise ValueError(f"TUYA_HUM_LIMIT_{number} must be between 0 and 100")
     if limits.temp_min >= limits.temp_max:
@@ -89,8 +89,9 @@ def _load_device_thresholds(number: int) -> Thresholds | None:
     return limits
 
 
-def load_devices() -> tuple[Device, ...]:
+def load_devices(base: Thresholds | None = None) -> tuple[Device, ...]:
     """Load up to MAX_DEVICES devices; keeps compatibility with the legacy .env keys."""
+    base = base or Thresholds()
     devices: list[Device] = []
     seen_ids: set[str] = set()
 
@@ -118,7 +119,7 @@ def load_devices() -> tuple[Device, ...]:
         devices.append(Device(
             id=device_id,
             name=name.strip(),
-            thresholds=_load_device_thresholds(number),
+            thresholds=_load_device_thresholds(number, base),
         ))
 
     if not devices:
@@ -185,6 +186,55 @@ def _env(key: str) -> str | None:
     return value or None
 
 
+def _env_number(key: str, default, cast=float):
+    """Optional numeric .env value: unset/blank -> default; invalid -> ValueError."""
+    raw = _env(key)
+    if raw is None:
+        return default
+    try:
+        value = cast(raw)
+    except ValueError:
+        kind = "an integer" if cast is int else "a number"
+        raise ValueError(f"{key} must be {kind}, got: {raw!r}") from None
+    if not math.isfinite(value):
+        raise ValueError(f"{key} must be a finite number, got: {raw!r}")
+    return value
+
+
+def _positive(key: str, default: int) -> int:
+    value = _env_number(key, default, int)
+    if value <= 0:
+        raise ValueError(f"{key} must be greater than 0")
+    return value
+
+
+def _load_thresholds() -> Thresholds:
+    """Global limits. Defaults live in Thresholds; .env keys override them."""
+    base = Thresholds()
+    limits = Thresholds(
+        temp_min=_env_number("TUYA_TEMP_MIN", base.temp_min),
+        temp_max=_env_number("TUYA_TEMP_MAX", base.temp_max),
+        hum_limit=_env_number("TUYA_HUM_LIMIT", base.hum_limit),
+    )
+    if limits.temp_min >= limits.temp_max:
+        raise ValueError("TUYA_TEMP_MIN must be lower than TUYA_TEMP_MAX")
+    if not 0 <= limits.hum_limit <= 100:
+        raise ValueError("TUYA_HUM_LIMIT must be between 0 and 100")
+    return limits
+
+
+def _load_timing() -> Timing:
+    """Polling / alert timing. Defaults live in Timing; .env keys override them."""
+    base = Timing()
+    return Timing(
+        interval=_positive("POLL_INTERVAL", base.interval),
+        status_interval=base.status_interval,
+        alert_repeat_interval=_positive("ALERT_REPEAT_INTERVAL", base.alert_repeat_interval),
+        offline_confirm_polls=_positive("OFFLINE_CONFIRM_POLLS", base.offline_confirm_polls),
+        report_interval=_positive("REPORT_INTERVAL", base.report_interval),
+    )
+
+
 def _require_pair(first: str, second: str, label: str) -> tuple[str, str] | None:
     """Both keys set -> channel enabled; neither -> disabled; one of them -> error."""
     a, b = _env(first), _env(second)
@@ -231,13 +281,18 @@ def load_settings() -> Settings:
             "LINE_GROUP_ID and/or TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID in .env."
         )
 
+    thresholds = _load_thresholds()
+    timing = _load_timing()
+
     return Settings(
         tuya_access_id=required["TUYA_ACCESS_ID"],
         tuya_access_secret=required["TUYA_ACCESS_SECRET"],
         tuya_api_endpoint=required["TUYA_API_ENDPOINT"],
         line_token=line[0] if line else None,
         line_group_id=line[1] if line else None,
-        devices=load_devices(),
+        devices=load_devices(thresholds),
+        thresholds=thresholds,
+        timing=timing,
         datalog=load_datalog_config(),
         telegram_token=telegram[0] if telegram else None,
         telegram_chat_id=telegram[1] if telegram else None,
