@@ -26,6 +26,31 @@ PRECAUTION_LINES = (
 FOOTER_TEXT = "Tuya T307 Monitoring System"
 
 
+def _precaution_items(enabled: bool) -> list[dict]:
+    """Precautions section of the Flex Message; empty when disabled (recovery/status)."""
+    if not enabled:
+        return []
+    return [
+        {"type": "separator", "margin": "md"},
+        {
+            "type": "text",
+            "text": PRECAUTIONS_TITLE,
+            "size": "sm",
+            "weight": "bold",
+            "color": "#344054",
+            "margin": "md",
+        },
+        {
+            "type": "text",
+            "text": "\n".join(PRECAUTION_LINES),
+            "size": "xs",
+            "color": "#667085",
+            "wrap": True,
+            "margin": "sm",
+        },
+    ]
+
+
 def build_flex_message(
     device: Device,
     title: str,
@@ -33,6 +58,7 @@ def build_flex_message(
     reading: Reading | None,
     detail: str,
     online: bool = True,
+    precautions: bool = True,
 ) -> dict:
     """reading is None for an offline device: values are shown as '--'."""
     temperature_text = f"{reading.temperature:.1f} °C" if reading else "-- °C"
@@ -153,23 +179,7 @@ def build_flex_message(
                         "color": "#98A2B3",
                         "margin": "md",
                     },
-                    {"type": "separator", "margin": "md"},
-                    {
-                        "type": "text",
-                        "text": PRECAUTIONS_TITLE,
-                        "size": "sm",
-                        "weight": "bold",
-                        "color": "#344054",
-                        "margin": "md",
-                    },
-                    {
-                        "type": "text",
-                        "text": "\n".join(PRECAUTION_LINES),
-                        "size": "xs",
-                        "color": "#667085",
-                        "wrap": True,
-                        "margin": "sm",
-                    },
+                    *_precaution_items(precautions),
                 ],
             },
             "footer": {
@@ -286,10 +296,11 @@ class LineNotifier:
         reading: Reading | None,
         detail: str,
         online: bool = True,
+        precautions: bool = True,
     ) -> bool:
         """Push a Flex Message. Return True only when LINE accepts it."""
         return self._push(
-            build_flex_message(device, title, color, reading, detail, online),
+            build_flex_message(device, title, color, reading, detail, online, precautions),
             f"{device.name} | {title}",
         )
 

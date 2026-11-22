@@ -39,6 +39,17 @@ def _esc(value: object) -> str:
     return escape(str(value), quote=False)
 
 
+def _precaution_lines(enabled: bool) -> list[str]:
+    """Precautions block (title, lines, spacer); empty when disabled (recovery/status)."""
+    if not enabled:
+        return []
+    return [
+        f"<b>{_esc(PRECAUTIONS_TITLE)}</b>",
+        *(_esc(line) for line in PRECAUTION_LINES),
+        "",
+    ]
+
+
 def build_message(
     device: Device,
     title: str,
@@ -46,6 +57,7 @@ def build_message(
     reading: Reading | None,
     detail: str,
     online: bool = True,
+    precautions: bool = True,
 ) -> str:
     """HTML text with the same fields and order as the LINE Flex Message.
     reading is None for an offline device: values are shown as '--'."""
@@ -70,9 +82,7 @@ def build_message(
         _esc(detail),
         f"<i>{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}</i>",
         SEPARATOR,
-        f"<b>{_esc(PRECAUTIONS_TITLE)}</b>",
-        *(_esc(line) for line in PRECAUTION_LINES),
-        "",
+        *_precaution_lines(precautions),
         f"<i>{_esc(FOOTER_TEXT)}</i>",
     ]
     return "\n".join(lines)[:MAX_MESSAGE_LENGTH]
@@ -98,11 +108,12 @@ class TelegramNotifier:
         reading: Reading | None,
         detail: str,
         online: bool = True,
+        precautions: bool = True,
     ) -> bool:
         """Send one message. Return True only when Telegram accepts it."""
         payload: dict = {
             "chat_id": self._chat_id,
-            "text": build_message(device, title, color, reading, detail, online),
+            "text": build_message(device, title, color, reading, detail, online, precautions),
             "parse_mode": "HTML",
             "disable_web_page_preview": True,
         }

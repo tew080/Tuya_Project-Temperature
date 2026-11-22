@@ -54,6 +54,7 @@ class _Event:
     color: str
     detail: str
     apply: Callable[[], None]
+    precautions: bool = True  # False for recovery and status messages
 
 
 def _clock(moment: datetime | None) -> str:
@@ -168,6 +169,7 @@ def _process_online(
             f"Back above the minimum limit after {_elapsed(state.temp_low_since)} "
             f"(started {_clock(state.temp_low_since)}).",
             set_state(temp_low_alert=False, temp_low_since=None),
+            precautions=False,
         ))
 
     # ── Temperature too high ──────────────────────────────────────────────
@@ -192,6 +194,7 @@ def _process_online(
             f"Back below the maximum limit after {_elapsed(state.temp_high_since)} "
             f"(started {_clock(state.temp_high_since)}).",
             set_state(temp_high_alert=False, temp_high_since=None),
+            precautions=False,
         ))
 
     # ── Humidity too high ─────────────────────────────────────────────────
@@ -216,10 +219,15 @@ def _process_online(
             f"Back to the normal range after {_elapsed(state.hum_since)} "
             f"(started {_clock(state.hum_since)}).",
             set_state(hum_alert=False, hum_since=None),
+            precautions=False,
         ))
 
-    def deliver(title: str, color: str, detail: str, carried: list[_Event]) -> bool:
-        if not notifier.send_flex(device, title, color, reading, detail, online=True):
+    def deliver(
+        title: str, color: str, detail: str, carried: list[_Event], precautions: bool
+    ) -> bool:
+        if not notifier.send_flex(
+            device, title, color, reading, detail, online=True, precautions=precautions
+        ):
             return False
         for event in carried:
             event.apply()
@@ -229,7 +237,7 @@ def _process_online(
 
     # Send one message per event (order: temp low → temp high → humidity)
     for event in events:
-        deliver(event.title, event.color, event.detail, [event])
+        deliver(event.title, event.color, event.detail, [event], event.precautions)
 
     # Periodic status report: only while the device is inside its limits.
     # Uses its own timer (last_report_sent), so repeat alerts are unaffected.
@@ -242,7 +250,9 @@ def _process_online(
             f"Status normal. Allowed range: {limits.temp_min:.1f}-{limits.temp_max:.1f} C, "
             f"humidity limit {limits.hum_limit:.1f} %."
         )
-        if notifier.send_flex(device, "STATUS REPORT", COLOR_OK, reading, detail, online=True):
+        if notifier.send_flex(
+            device, "STATUS REPORT", COLOR_OK, reading, detail, online=True, precautions=False
+        ):
             state.last_report_sent = time.monotonic()
             logger.log_event(device, reading, "STATUS REPORT", detail)
 
