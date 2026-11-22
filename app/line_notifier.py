@@ -282,6 +282,7 @@ def build_connectivity_flex(rows: Sequence[tuple[str, str, bool]]) -> dict:
 class LineNotifier:
     def __init__(self, token: str, group_id: str) -> None:
         self._group_id = group_id
+        self._failing = False  # True while pushes are failing (for the recovery notice)
         self._session = requests.Session()
         self._session.headers.update({
             "Content-Type": "application/json",
@@ -300,7 +301,10 @@ class LineNotifier:
         episode: str | None = None,
         phase: str = "single",
     ) -> bool:
-        """Push a Flex Message. episode/phase are accepted for the shared interface only." Return True only when LINE accepts it."""
+        """Push a Flex Message. Return True only when LINE accepts it.
+
+        episode/phase are accepted only to match the shared notifier interface.
+        """
         return self._push(
             build_flex_message(device, title, color, reading, detail, online, precautions),
             f"{device.name} | {title}",
@@ -312,14 +316,21 @@ class LineNotifier:
             response = self._session.post(
                 LINE_PUSH_URL, json=payload, timeout=REQUEST_TIMEOUT
             )
-            if response.status_code != 200:
-                print(f"LINE Error [{label}]:", response.status_code, response.text)
-                return False
-            print(f"LINE notification sent: {label}")
-            return True
         except requests.RequestException as error:
+            self._failing = True
             print(f"LINE Connection Error [{label}]:", error)
             return False
+
+        if response.status_code != 200:
+            self._failing = True
+            print(f"LINE Error [{label}]:", response.status_code, response.text)
+            return False
+
+        if self._failing:
+            self._failing = False
+            print("LINE channel recovered: messages are being delivered again")
+        print(f"LINE notification sent: {label}")
+        return True
 
     def send_connectivity(self, rows: Sequence[tuple[str, str, bool]]) -> bool:
         """Push ONE message for all devices that changed ON/OFF. Rows: (location, ID, online)."""

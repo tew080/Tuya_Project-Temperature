@@ -96,6 +96,7 @@ class TelegramNotifier:
         self._url = f"{TELEGRAM_API}/bot{token}/sendMessage"
         self._session = requests.Session()
         self._anchors: dict[str, int] = {}  # alarm episode -> message_id of its start message
+        self._failing = False  # True while sends are failing (for the recovery notice)
 
     def _redact(self, text: object) -> str:
         """Request errors embed the URL, which contains the bot token."""
@@ -150,6 +151,7 @@ class TelegramNotifier:
             try:
                 response = self._session.post(self._url, json=payload, timeout=REQUEST_TIMEOUT)
             except requests.RequestException as error:
+                self._failing = True
                 print(f"Telegram Connection Error [{label}]:", self._redact(error))
                 return False, None
 
@@ -159,6 +161,9 @@ class TelegramNotifier:
                 body = {}
 
             if response.status_code == 200 and body.get("ok") is True:
+                if self._failing:
+                    self._failing = False
+                    print("Telegram channel recovered: messages are being delivered again")
                 print(f"Telegram notification sent: {label}")
                 message_id = (body.get("result") or {}).get("message_id")
                 return True, message_id if isinstance(message_id, int) else None
@@ -173,6 +178,7 @@ class TelegramNotifier:
                 time.sleep(retry_after)
                 continue
 
+            self._failing = True
             print(
                 f"Telegram Error [{label}]:",
                 response.status_code,

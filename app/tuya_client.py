@@ -19,11 +19,17 @@ class TuyaClient:
         self._api.connect()
 
     def reconnect(self) -> bool:
-        """พยายามเชื่อมต่อ Tuya Cloud ใหม่เมื่อเน็ตหลุดหรือ token หมดอายุ"""
+        """Reconnect to Tuya Cloud after a network drop or token expiry.
+
+        [FIX] สร้าง TuyaOpenAPI ใหม่ใน local variable ก่อน; swap self._api เฉพาะเมื่อ
+        connect() สำเร็จ ป้องกันกรณีที่ connect() ล้มเหลวแล้ว self._api กลายเป็น
+        object ที่ใช้ไม่ได้ ทำให้ทุก read หลังจากนั้น fail เงียบๆ ทั้งหมด
+        """
         try:
             print("Attempting to reconnect to Tuya Cloud...")
-            self._api = TuyaOpenAPI(self._endpoint, self._access_id, self._access_secret)
-            self._api.connect()
+            new_api = TuyaOpenAPI(self._endpoint, self._access_id, self._access_secret)
+            new_api.connect()
+            self._api = new_api  # swap หลังจาก connect สำเร็จเท่านั้น
             print("Tuya reconnected successfully!")
             return True
         except Exception as error:
@@ -64,18 +70,24 @@ class TuyaClient:
         return self._parse_reading(response.get("result"), device_id)
 
     # ── internals ─────────────────────────────────────────────────────────
+
     def _get(self, path: str, device_id: str) -> dict | None:
-        """GET with automatic reconnect on token invalid or network error."""
+        """GET from the Tuya API, with one automatic reconnect + retry on
+        network failure or token expiry.
+
+        [FIX] เงื่อนไข reconnect แคบลง: reconnect เฉพาะเมื่อ response เป็น None
+        (network fail) หรือ code == 1010 (token หมดอายุ) เท่านั้น
+        กรณีอื่น เช่น permission denied (1106), device ID ผิด, rate limit
+        ไม่ reconnect เพราะการ reconnect ไม่ช่วยและสร้าง connection churn
+        """
         response = self._api.get(path, {})
 
         if not response or not response.get("success"):
             print(f"Tuya API Error [{device_id}]:", response)
 
-            # Token หมดอายุ หรือเน็ตหลุด → พยายาม reconnect 1 ครั้ง
             should_reconnect = (
-                response is None
-                or response.get("code") == TOKEN_INVALID_CODE
-                or not response.get("success")
+                response is None                           # network / connection lost
+                or response.get("code") == TOKEN_INVALID_CODE  # token expired
             )
             if should_reconnect:
                 if self.reconnect():
@@ -85,6 +97,7 @@ class TuyaClient:
 
             print(f"Unable to read device [{device_id}].")
             return None
+
         return response
 
     @staticmethod

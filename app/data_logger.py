@@ -53,6 +53,7 @@ class BufferedLogger(DataLogger):
         self._last_logged: dict[str, tuple[float, str]] = {}
         self._ready = False
         self._next_attempt = 0.0
+        self._write_failing = False  # True while writes fail (for the recovery notice)
 
     # ── backend hooks ─────────────────────────────────────────────────────
     def _connect(self) -> None:
@@ -65,33 +66,27 @@ class BufferedLogger(DataLogger):
     def setup(self) -> None:
         self._ensure_ready()
 
-
-
     def log_reading(self, device: Device, reading: Reading | None, status: str) -> None:
         """Buffer a reading.
-        - ปกติจะ throttle ตาม log_interval
-        - แต่ถ้าสถานะเปลี่ยน → log ทันที
-        - และเมื่อมีตัวใดตัวหนึ่งต้อง log → บังคับให้ทุกตัวในรอบนี้ถูก log ด้วย (เพื่อให้ชุดครบ)
+
+        Throttled to log_interval per device; logs immediately on first reading
+        or whenever the device's status changes (OK → TEMP HIGH, OFFLINE → OK, etc.)
+
+        [FIX] ลบ _force_full_cycle ออก: logic เดิมตั้งใจให้ device ที่เปลี่ยน
+        status บังคับ device อื่นๆ log พร้อมกัน แต่ไม่ทำงานจริงเพราะ flag ถูก
+        set หลัง must_log check แล้ว ซึ่ง device ที่ผ่านไปก่อนไม่มีทางรู้
         """
         now = time.monotonic()
         last = self._last_logged.get(device.id)
 
         must_log = (
-            last is None
-            or now - last[0] >= self._log_interval
-            or last[1] != status
+            last is None           # first reading
+            or now - last[0] >= self._log_interval   # throttle interval elapsed
+            or last[1] != status   # status changed → log immediately
         )
 
         if not must_log:
             return
-
-        # บังคับให้ทุกอุปกรณ์ถูก mark ว่าต้อง log ในรอบนี้
-        # (ใช้ flag ชั่วคราวใน instance)
-        if not hasattr(self, "_force_full_cycle"):
-            self._force_full_cycle = False
-
-        if last is None or last[1] != status:
-            self._force_full_cycle = True   # มีการเปลี่ยนสถานะ → ต้องการชุดเต็ม
 
         self._last_logged[device.id] = (now, status)
         self._push(READINGS, {
@@ -126,8 +121,13 @@ class BufferedLogger(DataLogger):
             for kind in (READINGS, EVENTS):
                 self._flush_kind(kind)
         except Exception as error:
+            self._write_failing = True
             print(f"{self.NAME} write failed (will retry):", error)
             self._next_attempt = time.monotonic() + RETRY_DELAY
+            return
+        if self._write_failing:
+            self._write_failing = False
+            print(f"{self.NAME} write recovered: buffered records sent")
 
     # ── internals ─────────────────────────────────────────────────────────
     def _push(self, kind: str, record: dict) -> None:
@@ -157,6 +157,7 @@ class BufferedLogger(DataLogger):
             self._ready = True
             return True
         except Exception as error:
+            self._write_failing = True
             self._next_attempt = time.monotonic() + RETRY_DELAY
             print(
                 f"{self.NAME} unavailable (monitoring continues, retry in {RETRY_DELAY}s):",
