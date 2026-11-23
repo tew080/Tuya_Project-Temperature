@@ -44,6 +44,9 @@ class DeviceState:
     offline_polls: int = 0              # consecutive offline polls (debounce)
     offline_since: datetime | None = None
     last_report_sent: float = field(default_factory=time.monotonic)  # report timer, separate from alerts
+    # Scheduled reports (REPORT_TIMES): the clock slot last delivered. Persisted so a
+    # restart does not repeat a slot that was already sent.
+    last_report_slot: datetime | None = None
     temp_low_since: datetime | None = None   # when the current alarm started
     temp_high_since: datetime | None = None
     hum_since: datetime | None = None

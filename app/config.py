@@ -5,6 +5,7 @@ import math
 import os
 import re
 from dataclasses import dataclass, replace
+from datetime import time as dt_time
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -32,6 +33,9 @@ class Timing:
     offline_alert_after: int = 15 * 60  # sensor offline this long -> one real alert (0 = never)
     read_fail_alert_polls: int = 5      # consecutive failed API reads before a CANNOT READ alert
     alert_confirm_polls: int = 1        # consecutive out-of-range polls before the first alert
+    report_times: tuple[dt_time, ...] = ()  # fixed daily clock times; empty = use report_interval
+    report_all: bool = False            # False: only normal devices; True: every device
+    report_catchup: int = 30 * 60       # a slot is still sent this late (seconds), then skipped
 
 @dataclass(frozen=True)
 class DataLogConfig:
@@ -220,6 +224,37 @@ def _non_negative(key: str, default: int) -> int:
     return value
 
 
+def _flag(key: str, default: bool) -> bool:
+    """Optional on/off .env value: only 0 or 1 is accepted."""
+    raw = _env(key)
+    if raw is None:
+        return default
+    if raw not in ("0", "1"):
+        raise ValueError(f"{key} must be 0 or 1, got: {raw!r}")
+    return raw == "1"
+
+
+def _load_report_times() -> tuple[dt_time, ...]:
+    """REPORT_TIMES=08:00,14:00,20:00 -> sorted, de-duplicated times. Blank -> ()."""
+    raw = _env("REPORT_TIMES")
+    if raw is None:
+        return ()
+    found: set[dt_time] = set()
+    for part in re.split(r"[,;\s]+", raw):
+        if not part:
+            continue
+        match = re.fullmatch(r"(\d{1,2}):(\d{2})", part)
+        if not match or int(match.group(1)) > 23 or int(match.group(2)) > 59:
+            raise ValueError(
+                f"REPORT_TIMES must be HH:MM values separated by commas "
+                f"(e.g. 08:00,14:00,20:00), got: {part!r}"
+            )
+        found.add(dt_time(int(match.group(1)), int(match.group(2))))
+    if not found:
+        raise ValueError("REPORT_TIMES has no valid HH:MM value")
+    return tuple(sorted(found))
+
+
 def _load_thresholds() -> Thresholds:
     """Global limits. Defaults live in Thresholds; .env keys override them."""
     base = Thresholds()
@@ -238,8 +273,12 @@ def _load_thresholds() -> Thresholds:
 def _load_timing() -> Timing:
     """Polling / alert timing. Defaults live in Timing; .env keys override them."""
     base = Timing()
+    interval = _positive("POLL_INTERVAL", base.interval)
+    report_catchup = _positive("REPORT_CATCHUP", base.report_catchup)
+    if report_catchup < interval:
+        raise ValueError("REPORT_CATCHUP must be at least POLL_INTERVAL")
     return Timing(
-        interval=_positive("POLL_INTERVAL", base.interval),
+        interval=interval,
         status_interval=base.status_interval,
         alert_repeat_interval=_positive("ALERT_REPEAT_INTERVAL", base.alert_repeat_interval),
         offline_confirm_polls=_positive("OFFLINE_CONFIRM_POLLS", base.offline_confirm_polls),
@@ -247,6 +286,9 @@ def _load_timing() -> Timing:
         offline_alert_after=_non_negative("OFFLINE_ALERT_AFTER", base.offline_alert_after),
         read_fail_alert_polls=_positive("READ_FAIL_ALERT_POLLS", base.read_fail_alert_polls),
         alert_confirm_polls=_positive("ALERT_CONFIRM_POLLS", base.alert_confirm_polls),
+        report_times=_load_report_times(),
+        report_all=_flag("REPORT_ALL", base.report_all),
+        report_catchup=report_catchup,
     )
 
 

@@ -81,6 +81,15 @@ def run(settings: Settings) -> None:
         if settings.heartbeat_url:
             print("Heartbeat: enabled")
         print(f"Configured devices: {len(settings.devices)}")
+        timing = settings.timing
+        schedule = (
+            "at " + ", ".join(t.strftime("%H:%M") for t in timing.report_times)
+            if timing.report_times else f"every {timing.report_interval}s"
+        )
+        print(
+            f"Status report: {schedule} | "
+            f"{'all devices' if timing.report_all else 'normal devices only'}"
+        )
 
         offline_reminder = [time.monotonic()]
         read_failed: set[str] = set()  # devices whose last read failed (for the recovery notice)

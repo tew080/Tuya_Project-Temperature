@@ -8,7 +8,12 @@ Behaviour:
   (own timer per alarm kind) with how long the alarm has lasted (phase "ongoing")
 - When value returns to normal → [RECOVERED] message with the total duration (phase "end")
 - Each alarm is an "episode"; notifiers use it to thread start/ongoing/recovered messages
-- Periodic STATUS REPORT for devices inside their limits (own timer, phase "single")
+- Periodic STATUS REPORT (own timer, phase "single"). Two schedules:
+  * `timing.report_times` set (REPORT_TIMES=08:00,14:00,20:00): fixed clock times, one
+    report per time, still sent up to `timing.report_catchup` seconds late
+  * otherwise every `timing.report_interval` seconds
+  `timing.report_all` False: only devices inside their limits; True: every device
+  (out of range and confirmed offline too)
 - Sensor OFFLINE longer than `timing.offline_alert_after` → one DEVICE OFFLINE alert,
   then [RECOVERED] DEVICE ONLINE (short blips stay silent, only the Events log)
 - Sensor cannot be READ (cloud/API error) for `timing.read_fail_alert_polls` polls →
@@ -18,7 +23,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Callable
 
 from .config import Thresholds, Timing
@@ -115,7 +120,7 @@ def process_device(
         )
     else:
         _process_offline(
-            device, state, notifier, timing, logger, connectivity, offline_reminder
+            device, state, notifier, limits, timing, logger, connectivity, offline_reminder
         )
 
 
@@ -128,6 +133,81 @@ def send_connectivity(changes: list[ConnectivityChange], logger: DataLogger) -> 
                 change.device, change.reading, change.event,
                 "Connection restored" if change.online else "Connection lost",
             )
+
+
+# ── periodic status report ────────────────────────────────────────────────────
+
+def _latest_slot(timing: Timing, now: datetime) -> datetime:
+    """Most recent scheduled report time that is <= now (report_times is sorted)."""
+    today = [
+        slot for slot in (datetime.combine(now.date(), t) for t in timing.report_times)
+        if slot <= now
+    ]
+    if today:
+        return today[-1]
+    yesterday = now.date() - timedelta(days=1)
+    return datetime.combine(yesterday, timing.report_times[-1])
+
+
+def _report_due(state: DeviceState, timing: Timing) -> tuple[bool, datetime | None]:
+    """(due, slot). slot is the scheduled time being reported (None in interval mode)."""
+    if not timing.report_times:
+        return time.monotonic() - state.last_report_sent >= timing.report_interval, None
+    now = datetime.now()
+    slot = _latest_slot(timing, now)
+    if state.last_report_slot is not None and state.last_report_slot >= slot:
+        return False, None  # this slot was already delivered
+    if (now - slot).total_seconds() > timing.report_catchup:
+        return False, None  # missed it by too much: wait for the next slot
+    return True, slot
+
+
+def _maybe_send_report(
+    device: Device, state: DeviceState, reading: Reading | None, online: bool,
+    notifier: Notifier, limits: Thresholds, timing: Timing, logger: DataLogger,
+) -> None:
+    """Send the periodic STATUS REPORT when due.
+    reading is None for a confirmed-offline device."""
+    if reading is not None:
+        status = reading_status(reading, limits)
+        normal = status == "OK"
+    else:
+        status, normal = STATUS_OFFLINE, False
+    if not normal and not timing.report_all:
+        return  # default: only devices inside their limits
+    due, slot = _report_due(state, timing)
+    if not due:
+        return
+
+    range_text = (
+        f"Allowed range: {limits.temp_min:.1f}-{limits.temp_max:.1f} C, "
+        f"humidity limit {limits.hum_limit:.1f} %."
+    )
+    if reading is None:
+        title, color = "STATUS REPORT (OFFLINE)", COLOR_OFFLINE
+        detail = (
+            f"No signal from the sensor for {_elapsed(state.offline_since)}. "
+            f"Temperature is NOT being monitored. {range_text}"
+        )
+    elif normal:
+        title, color = "STATUS REPORT", COLOR_OK
+        detail = f"Status normal. {range_text}"
+    else:
+        title = f"STATUS REPORT ({status})"
+        color = (
+            COLOR_LOW if "TEMP LOW" in status
+            else COLOR_HIGH if "TEMP HIGH" in status
+            else COLOR_HUMIDITY
+        )
+        detail = f"Out of range: {status}. {range_text}"
+
+    if notifier.send_flex(
+        device, title, color, reading, detail, online=online, precautions=False,
+    ):
+        state.last_report_sent = time.monotonic()
+        if slot is not None:
+            state.last_report_slot = slot
+        logger.log_event(device, reading, title, detail)
 
 
 # ── API read failures (state unknown) ─────────────────────────────────────────
@@ -301,27 +381,14 @@ def _process_online(
     for event in events:
         deliver(event)
 
-    # Periodic status report: only while the device is inside its limits.
-    in_range = (
-        limits.temp_min <= temperature <= limits.temp_max
-        and humidity <= limits.hum_limit
-    )
-    if in_range and now - state.last_report_sent >= timing.report_interval:
-        detail = (
-            f"Status normal. Allowed range: {limits.temp_min:.1f}-{limits.temp_max:.1f} C, "
-            f"humidity limit {limits.hum_limit:.1f} %."
-        )
-        if notifier.send_flex(
-            device, "STATUS REPORT", COLOR_OK, reading, detail, online=True, precautions=False,
-        ):
-            state.last_report_sent = time.monotonic()
-            logger.log_event(device, reading, "STATUS REPORT", detail)
+    # Periodic status report (normal devices only, or all devices when REPORT_ALL=1).
+    _maybe_send_report(device, state, reading, True, notifier, limits, timing, logger)
 
 
 # ── offline path ──────────────────────────────────────────────────────────────
 
 def _process_offline(
-    device, state, notifier, timing, logger, connectivity, offline_reminder
+    device, state, notifier, limits, timing, logger, connectivity, offline_reminder
 ) -> None:
     if state.offline_since is None:
         state.offline_since = datetime.now()
@@ -373,6 +440,9 @@ def _process_offline(
         ):
             state.offline_alert_since = offline_since
             logger.log_event(device, None, title, detail)
+
+    # Scheduled/periodic report for a confirmed-offline device (only with REPORT_ALL=1)
+    _maybe_send_report(device, state, None, False, notifier, limits, timing, logger)
 
     # Periodic offline reminder (shared timer)
     if time.monotonic() - offline_reminder[0] >= timing.status_interval:

@@ -15,6 +15,7 @@ PERSISTED_BOOLS = ("temp_low_alert", "temp_high_alert", "hum_alert")
 PERSISTED_TRISTATE = ("online",)  # True / False / None
 PERSISTED_DATETIMES = (
     "temp_low_since", "temp_high_since", "hum_since", "offline_since", "offline_alert_since",
+    "last_report_slot",
 )
 MAX_AGE_HOURS = 72  # ignore a stale state file (monitor was off for days)
 
