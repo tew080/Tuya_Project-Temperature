@@ -10,15 +10,22 @@
  * acknowledged but ignored: they duplicate Readings and arrive out of order after an outage.
  * Limits/intervals shown in the explanation blocks are sent by the Python system in "setup".
  *
+ * Summary (rolling, current month; weeks = Monday..Sunday, clipped to the month)
+ *   current week            : shown day by day (Monday .. today)
+ *   week finished (Sunday passed) : its daily rows are removed and replaced by ONE weekly row
+ *   4 full weeks finished   : the weekly rows are merged into ONE month-to-date row (1st .. last finished Sunday)
+ *   month ends              : whole month = one row "YYYY-MM", the day sheets are merged
+ *                             into the archive sheet "YYYY-MM"
+ *
  * Retention
- *   Summary / day   : today only, cleared when a new day starts
- *   Summary / week  : weeks (Mon-Sun, clipped to the current month), cleared when a new month starts
- *   Summary / month : last KEEP_MONTHS months (including the current one)
- *   Raw data        : Readings_ day sheets stay for the current month; when a month ends they are merged
- *                     into one sheet named "YYYY-MM", which is deleted after KEEP_MONTHS months
+ *   Summary day / week rows : current month only (rebuilt every refresh)
+ *   Summary month rows      : last KEEP_MONTHS months (including the current one)
+ *   Raw data                : Readings_ day sheets stay for the current month; when a month ends they are merged
+ *                             into one sheet named "YYYY-MM", which is deleted after KEEP_MONTHS months
  *
  * Summaries are refreshed by an hourly trigger (run installTriggers once) and, in addition, about
- * one minute after the first data of a new day arrives (so the new day shows up right after 00:00).
+ * one minute after the first data of a new day arrives (so the new day shows up right after 00:00)
+ * and about one minute after backlog rows of an earlier day arrive (e.g. after an outage).
  */
 
 const READINGS_PREFIX = "Readings";
@@ -82,10 +89,17 @@ TYPE_ORDER[T_DAY] = 0;
 TYPE_ORDER[T_WEEK] = 1;
 TYPE_ORDER[T_MONTH] = 2;
 
+// "Abnormal periods" column: hours of the day with TEMP HIGH / TEMP LOW / HUMIDITY HIGH / OFFLINE rows
+const ABN_TYPES = ["TEMP HIGH", "TEMP LOW", "HUMIDITY HIGH", "OFFLINE"];
+const ABN_HOUR_SHARE = 0.25;   // an hour counts as a period when it has >= 25% of the busiest hour's abnormal rows
+
+const WEEK_DAYS = 7;        // a full week (Mon..Sun, entirely inside the month)
+const WEEKS_PER_MONTH = 4;  // 4 full weeks finished = merged into one month-to-date row
+
 const SUMMARY_HEADER = ["ประเภท", "ช่วงเวลา", "ชื่ออุปกรณ์", "อุณหภูมิต่ำสุด (°C)", "อุณหภูมิสูงสุด (°C)",
                         "อุณหภูมิเฉลี่ย (°C)", "ความชื้นเฉลี่ย (%)", "TEMP HIGH (ครั้ง)", "TEMP LOW (ครั้ง)",
-                        "HUMIDITY HIGH (ครั้ง)", "OFFLINE (ครั้ง)"];
-const SUMMARY_FORMATS = ["@", "@", "@", "0.0", "0.0", "0.0", "0.0", "0", "0", "0", "0"];
+                        "HUMIDITY HIGH (ครั้ง)", "OFFLINE (ครั้ง)", "ช่วงเวลาที่ผิดปกติบ่อย (สถานะที่พบมากสุด)"];
+const SUMMARY_FORMATS = ["@", "@", "@", "0.0", "0.0", "0.0", "0.0", "0", "0", "0", "0", "@"];
 
 // ── Limits sent by the Python system ────────────────────────────────────────
 
@@ -198,20 +212,26 @@ function reportNotes_() {
 function summaryNotes_() {
   const L = getLimits_();
   return [
-    "คำอธิบาย: สรุปอุณหภูมิ/ความชื้นของแต่ละอุปกรณ์ รวมรายวัน รายสัปดาห์ รายเดือนไว้ในชีตเดียว",
+    "คำอธิบาย: รายงานสรุปอุณหภูมิ/ความชื้นของแต่ละอุปกรณ์ แบบไล่สะสม วัน → สัปดาห์ → เดือน",
     "• 1 แถว = 1 อุปกรณ์ใน 1 ช่วงเวลา เรียง รายวัน → รายสัปดาห์ → รายเดือน (ช่วงที่ใหม่กว่าอยู่บน)",
-    "• รายวัน (พื้นเขียว): เฉพาะวันนี้ ล้างอัตโนมัติเมื่อขึ้นวันใหม่ (ย้อนหลังดูที่ชีต Readings_ ของวันนั้น)",
-    "• รายสัปดาห์ (พื้นเหลืองอ่อน/เหลืองเข้มสลับกันทีละสัปดาห์): จันทร์ ~ อาทิตย์ นับเฉพาะวันที่อยู่ในเดือนปัจจุบัน",
-    "   สัปดาห์ที่คาบเกี่ยวสองเดือนจะถูกตัดที่วันที่ 1 และล้างทั้งหมดเมื่อขึ้นเดือนใหม่",
-    "• รายเดือน (พื้นฟ้าอ่อน/ฟ้าเข้มสลับกันทีละเดือน): เก็บย้อนหลัง " + keepText_() + " เก่ากว่านั้นจะถูกลบ",
-    "• ชื่อเดือนเป็นรูปแบบ ปี-เดือน เช่น 2026-11 ตรงกับชื่อชีตข้อมูลดิบของเดือนที่ผ่านมา",
-    "• สรุปจากชีต Readings (ตัวอย่างที่ระบบหลักบันทึกไว้) ต่ำสุด/สูงสุด/เฉลี่ยไม่รวมแถว OFFLINE ที่ไม่มีค่า",
-    "• ค่าที่เกินเกณฑ์ซึ่งระบบหลักอ่านพบจะถูกบันทึกทันที แต่การแกว่งในช่วงปกติระหว่างรอบบันทึกอาจไม่ปรากฏในค่าต่ำสุด/สูงสุด",
+    "• รายวัน (พื้นเขียว): แสดงทีละวันเฉพาะสัปดาห์ปัจจุบัน (จันทร์ ~ วันนี้)",
+    "• รายสัปดาห์ (พื้นเหลือง): สัปดาห์ จันทร์ ~ อาทิตย์ เมื่อสัปดาห์จบ (ผ่านวันอาทิตย์ไปแล้ว) แถวรายวันของสัปดาห์นั้นรวมถึงเมื่อวานจะถูกลบออกจากชีตนี้ แล้วแทนด้วย 1 แถวรายสัปดาห์",
+    "   ชื่อแถว = สัปดาห์ที่ N ของเดือน ตามด้วยช่วงวันที่ในวงเล็บ (สัปดาห์ที่ 1 คือสัปดาห์ที่มีวันที่ 1 ของเดือน)",
+    "   สัปดาห์ที่คาบเกี่ยวสองเดือนจะถูกตัดที่วันที่ 1 / สิ้นเดือน (นับเฉพาะวันที่อยู่ในเดือนนั้น จึงอาจมีไม่ครบ 7 วัน)",
+    "• รายเดือน (พื้นฟ้า): เมื่อจบครบ " + WEEKS_PER_MONTH + " สัปดาห์เต็ม (7 วัน) แถวรายสัปดาห์จะถูกลบ แล้วรวมเป็นแถวเดือนช่วง วันที่ 1 ~ อาทิตย์สุดท้ายที่จบแล้ว",
+    "   วันหลังจากนั้นแสดงเป็นรายวันต่อ และเมื่อสิ้นเดือน จะรวมทั้งเดือนเป็นแถวเดียว (เช่น 2026-11)",
+    "• การลบแถวรายวัน/รายสัปดาห์ เป็นการลบเฉพาะในชีต Summary นี้ ข้อมูลดิบทุกค่ายังอยู่ในชีต Readings_ (เดือนเก่าอยู่ในชีต ปี-เดือน)",
+    "• เมื่อขึ้นเดือนใหม่ ชีตรายวันของเดือนเก่าถูกรวมเป็นชีต ปี-เดือน และแถวรายเดือนเก่าเก็บย้อนหลัง " + keepText_(),
+    "• ต่ำสุด/สูงสุด/เฉลี่ย ไม่รวมแถว OFFLINE ที่ไม่มีค่า",
     "• (ครั้ง) = จำนวนเหตุการณ์ นับ 1 ครั้งเมื่ออุปกรณ์เปลี่ยนจากปกติเป็นสถานะนั้น (แถวที่บันทึกซ้ำทุก " + dur_(L.log_interval) + " ระหว่างเหตุการณ์เดียวกันไม่นับซ้ำ)",
-    "• เหตุการณ์ที่เกิดอยู่แล้วตอนเริ่มช่วงเวลา (เช่น ข้ามเที่ยงคืน) นับ 1 ครั้งในช่วงนั้น ระยะเวลาที่แน่นอนดูได้จากชีต Readings",
+    "• เหตุการณ์ที่เกิดอยู่แล้วตอนเริ่มช่วงเวลา (เช่น ข้ามเที่ยงคืน) นับ 1 ครั้งในช่วงนั้น จึงผลรวมรายวันอาจมากกว่ารายสัปดาห์/เดือน (เหตุการณ์เดียวที่คาบเกี่ยวสองวันนับ 1 ครั้งในสัปดาห์/เดือน แต่โผล่ในรายวันของทั้งสองวัน)",
     "• สถานะผิดปกติหลายอย่างพร้อมกัน (เช่น TEMP LOW, HUMIDITY HIGH) นับแยกตามแต่ละคอลัมน์",
+    "• ช่วงเวลาที่ผิดปกติบ่อย = ช่วงชั่วโมงของวัน (ตาม timezone ของ Spreadsheet) ที่พบแถวผิดปกติ (TEMP HIGH / TEMP LOW / HUMIDITY HIGH / OFFLINE) มาก",
+    "   นับชั่วโมงที่มีแถวผิดปกติอย่างน้อย " + Math.round(ABN_HOUR_SHARE * 100) + "% ของชั่วโมงที่มากที่สุด ชั่วโมงที่ติดกันรวมเป็น 1 ช่วง",
+    "   แสดงทุกช่วง ช่วงละ 1 บรรทัด เรียงตามเวลา ท้ายบรรทัดคือสถานะที่พบมากที่สุดในช่วงนั้น (ไม่มีการตัดช่วงทิ้ง)",
+    "• ข้อมูลที่ส่งเข้ามาย้อนหลัง (หลังระบบหลักดับแล้วกลับมา) จะถูกคำนวณใหม่ภายในประมาณ 1 นาทีหลังได้รับ",
     "• อัปเดตทุกชั่วโมงโดยตัวตั้งเวลา (ต้องรัน installTriggers หนึ่งครั้ง) และอัปเดตอีกครั้งประมาณ 1 นาทีหลังได้ข้อมูลแรกของวันใหม่",
-    "• ช่วงเวลาปัจจุบัน (วัน/สัปดาห์/เดือนนี้) เป็นข้อมูลถึงการอัปเดตล่าสุดเท่านั้น อาจช้าได้ถึง 1 ชั่วโมง",
+    "• ข้อมูลของวันปัจจุบันเป็นข้อมูลถึงการอัปเดตล่าสุดเท่านั้น อาจช้าได้ถึง 1 ชั่วโมง",
     ""
   ].concat(limitsLines_(), [
     "",
@@ -339,9 +359,12 @@ function appendReadings_(ss, rows, batchId) {
     console.error("Report update failed: " + err);
   }
 
-  // First data of a new day: refresh the summaries shortly (separate trigger, so this request stays fast).
+  // First data of a new day, or backlog rows of an earlier day (after an outage): refresh the summaries
+  // shortly (separate one-shot trigger, so this request stays fast).
   try {
     ensureDailyRun_(tz);
+    const todayName = readingsName_(new Date(), tz);
+    if (Object.keys(byDay).some(function (n) { return n !== todayName; })) scheduleSummaryRun_();
   } catch (err) {
     console.error("Summary scheduling failed: " + err);
   }
@@ -537,25 +560,9 @@ function refreshReportBlock_(ss) {
   writeCurrentState_(ss, sheet, replay_(rows), rows.length ? rows[rows.length - 1][0] : null);
 }
 
-// ── Summary (day / week / month in one sheet) ───────────────────────────────
+// ── Summary (rolling: day -> week -> month, in one sheet) ───────────────────
 
-function generateDailySummary(date) {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const tz = ss.getSpreadsheetTimeZone();
-  const d = date instanceof Date ? date : new Date();
-  const label = Utilities.formatDate(d, tz, J_DATE);
-  const stats = aggregate_(ss, [readingsName_(d, tz)]);
-  upsertSummary_(ss, T_DAY, label, toRows_(T_DAY, label, stats));
-}
-
-function generateWeeklySummary(date) {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const tz = ss.getSpreadsheetTimeZone();
-  const d = date instanceof Date ? date : new Date();
-  const week = weekRange_(d, tz);
-  upsertSummary_(ss, T_WEEK, week.label, toRows_(T_WEEK, week.label, aggregate_(ss, week.names)));
-}
-
+/** Manual: whole month (month = "YYYY-MM"; default = current month). Normally written automatically at month end. */
 function generateMonthlySummary(date) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const tz = ss.getSpreadsheetTimeZone();
@@ -563,30 +570,75 @@ function generateMonthlySummary(date) {
   monthlySummaryFor_(ss, Utilities.formatDate(d, tz, J_MONTH));
 }
 
-/** Month = day sheets of that month + the archive sheet "YYYY-MM" (if the month was already merged). */
+/** Whole month = day sheets of that month + the archive sheet "YYYY-MM" (if the month was already merged). */
 function monthlySummaryFor_(ss, month) {
+  const tz = ss.getSpreadsheetTimeZone();
   const prefix = READINGS_PREFIX + "_" + month + "-";
   const names = ss.getSheets().map(function (s) { return s.getName(); })
     .filter(function (n) { return n === month || n.indexOf(prefix) === 0; });
-  upsertSummary_(ss, T_MONTH, month, toRows_(T_MONTH, month, aggregate_(ss, names)));
+  upsertSummary_(ss, T_MONTH, month, toRows_(T_MONTH, month, aggregate_(ss, tz, names)));
 }
 
-/** Monday..Sunday around d, clipped to d's month. Label "2026-11-02 ~ 2026-11-08". */
-function weekRange_(d, tz) {
-  const month = Utilities.formatDate(d, tz, J_MONTH);
-  const monday = mondayOf_(d, tz);
-  const days = [];
-  for (let i = 0; i < 7; i++) {
-    const day = Utilities.formatDate(addDays_(monday, i), tz, J_DAY);
-    if (day.slice(0, 7) === month) days.push(day);
-  }
-  return {
-    label: days[0] + " ~ " + days[days.length - 1],
-    names: days.map(function (day) { return READINGS_PREFIX + "_" + day; })
+/**
+ * Rows to show for the CURRENT month. Weeks are Monday..Sunday, clipped to the month; a week is finished
+ * once its Sunday is before today.
+ *   finished weeks, fewer than 4 full ones : one row per finished week
+ *   4 full weeks finished                  : ONE month-to-date row (day 1 .. last finished Sunday)
+ *   then one row per day from the first day not covered above up to today
+ * The final whole-month row ("YYYY-MM") is written when the month ends.
+ */
+function summaryRows_(ss, tz, now) {
+  const month = Utilities.formatDate(now, tz, J_MONTH);
+  const today = Number(Utilities.formatDate(now, tz, "d"));
+  const year = Number(month.slice(0, 4)), mon = Number(month.slice(5, 7));
+  const isSunday = function (d) { return new Date(Date.UTC(year, mon - 1, d)).getUTCDay() === 0; };
+  const out = [];
+
+  const add = function (type, label, from, to) {
+    const names = [];
+    for (let d = from; d <= to; d++) names.push(dayName_(month, d));
+    out.push.apply(out, toRows_(type, label, aggregate_(ss, tz, names)));
   };
+  const dayLabel = function (d) { return month + "-" + pad2_(d); };
+
+  const weeks = [];            // finished weeks: [fromDay, toDay]
+  let from = 1;
+  for (let d = 1; d < today; d++) {
+    if (isSunday(d)) { weeks.push([from, d]); from = d + 1; }
+  }
+  const fullWeeks = weeks.filter(function (w) { return w[1] - w[0] + 1 === WEEK_DAYS; }).length;
+
+  if (fullWeeks >= WEEKS_PER_MONTH) {
+    add(T_MONTH, dayLabel(1) + " ~ " + dayLabel(weeks[weeks.length - 1][1]), 1, weeks[weeks.length - 1][1]);
+  } else {
+    weeks.forEach(function (w, i) {
+      add(T_WEEK, "สัปดาห์ที่ " + (i + 1) + " (" + dayLabel(w[0]) + " ~ " + dayLabel(w[1]) + ")", w[0], w[1]);
+    });
+  }
+  for (let d = from; d <= today; d++) add(T_DAY, dayLabel(d), d, d);
+  return out;
 }
 
-/** Hourly trigger target (and one-shot after the first data of a new day). */
+/** Replace every day / week / month-to-date row with `rows`; finished-month rows ("YYYY-MM") are kept. */
+function replaceCurrentMonth_(ss, tz, rows) {
+  const sh = ensureSheet_(ss, summarySpec_(), false);
+  const n = SUMMARY_HEADER.length;
+  const lastR = lastRow_(sh);
+  const month = Utilities.formatDate(new Date(), tz, J_MONTH);
+
+  let all = lastR >= 2
+    ? sh.getRange(2, 1, lastR - 1, n).getValues().filter(function (r) { return r[0] !== ""; })
+    : [];
+  all = all.filter(function (r) {
+    const label = String(r[1]);
+    return r[0] === T_MONTH && label.indexOf("~") < 0 && label !== month;
+  });
+  all = pruneSummary_(all.concat(rows), tz);
+  sortSummary_(all);
+  writeSummary_(sh, all, lastR);
+}
+
+/** Hourly trigger target (and one-shot after the first data of a new day / after backlog rows). */
 function runSummaries() {
   withLock_(refreshAllSummaries_);
 }
@@ -595,22 +647,11 @@ function refreshAllSummaries_() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const tz = ss.getSpreadsheetTimeZone();
   clearReportIfNewDay_(ss);
-
   const now = new Date();
-  const thisMonth = Utilities.formatDate(now, tz, J_MONTH);
-  generateDailySummary(now);                 // only today is kept
-
-  // yesterday + today: covers the week / month that just ended at midnight
-  const done = {};
-  [addDays_(now, -1), now].forEach(function (d) {
-    const month = Utilities.formatDate(d, tz, J_MONTH);
-    if (month === thisMonth) {               // weeks of older months are no longer shown
-      const w = weekRange_(d, tz).label;
-      if (!done["w" + w]) { generateWeeklySummary(d); done["w" + w] = true; }
-    }
-    if (!done["m" + month]) { monthlySummaryFor_(ss, month); done["m" + month] = true; }
-  });
-
+  // Month that just ended: write its final whole-month row first (so the day / week rows of that month
+  // are never dropped without a replacement, even if merging the day sheets fails below).
+  monthlySummaryFor_(ss, shiftMonth_(Utilities.formatDate(now, tz, J_MONTH), -1));
+  replaceCurrentMonth_(ss, tz, summaryRows_(ss, tz, now));
   maintainRetention_(ss, tz);
 }
 
@@ -618,7 +659,7 @@ function refreshAllSummaries_() {
 function maintainRetention_(ss, tz) {
   archiveOldMonths_(ss, tz);
   pruneArchives_(ss, tz);
-  upsertSummary_(ss, null, null, []);        // day / week / month reset even when no new data came in
+  upsertSummary_(ss, null, null, []);        // retention applies even when no new data came in
 }
 
 /** Manual: rebuild the Summary from every existing Readings_ / YYYY-MM sheet. Run once after updating this script. */
@@ -626,28 +667,20 @@ function rebuildAllSummaries() {
   withLock_(function () {
     const ss = SpreadsheetApp.getActiveSpreadsheet();
     const tz = ss.getSpreadsheetTimeZone();
-    const now = new Date();
-    const thisMonth = Utilities.formatDate(now, tz, J_MONTH);
+    const thisMonth = Utilities.formatDate(new Date(), tz, J_MONTH);
 
-    const days = [];
     const months = {};
     ss.getSheets().forEach(function (s) {
       const name = s.getName();
-      const m = /^Readings_(\d{4}-\d{2}-\d{2})$/.exec(name);
-      if (m) { days.push(m[1]); months[m[1].slice(0, 7)] = true; }
+      const m = /^Readings_(\d{4}-\d{2})-\d{2}$/.exec(name);
+      if (m) months[m[1]] = true;
       else if (/^\d{4}-\d{2}$/.test(name)) months[name] = true;
     });
-
-    Object.keys(months).sort().forEach(function (m) { monthlySummaryFor_(ss, m); });
-
-    const done = {};
-    days.sort().forEach(function (ds) {
-      if (ds.slice(0, 7) !== thisMonth) return;
-      const d = Utilities.parseDate(ds, tz, J_DAY);
-      const w = weekRange_(d, tz).label;
-      if (!done[w]) { generateWeeklySummary(d); done[w] = true; }
+    Object.keys(months).sort().forEach(function (m) {
+      if (m < thisMonth) monthlySummaryFor_(ss, m);   // finished months
     });
-    generateDailySummary(now);
+
+    replaceCurrentMonth_(ss, tz, summaryRows_(ss, tz, new Date()));
     maintainRetention_(ss, tz);
   });
 }
@@ -750,10 +783,11 @@ function runSummariesOnce() {
  * time a device goes from normal to TEMP HIGH / TEMP LOW / HUMIDITY HIGH / OFFLINE (rows are processed
  * in time order, so the repeated rows logged every log_interval during one alarm count only once).
  * An alarm that is already active when a period starts counts once in that period.
+ * hours[h] = [TEMP HIGH, TEMP LOW, HUMIDITY HIGH, OFFLINE] row counts of hour h (for the "abnormal periods" column).
  */
-function aggregate_(ss, sheetNames) {
+function aggregate_(ss, tz, sheetNames) {
   const stats = {};
-  const prev = {}; // device -> flags of its previous row
+  const prev = {}; // device -> state of its previous row
   sheetNames.slice().sort().forEach(function (n) { // names sort chronologically ("YYYY-MM" archive first)
     const sh = ss.getSheetByName(n);
     if (!sh) return;
@@ -766,9 +800,11 @@ function aggregate_(ss, sheetNames) {
     rows.forEach(function (r) {
       const name = str_(r[1]);
       const s = stats[name] || (stats[name] = {
-        min: Infinity, max: -Infinity, tSum: 0, tN: 0, hSum: 0, hN: 0, high: 0, low: 0, hum: 0, off: 0
+        min: Infinity, max: -Infinity, tSum: 0, tN: 0, hSum: 0, hN: 0, high: 0, low: 0, hum: 0, off: 0,
+        hours: hours24_()
       });
       const p = prev[name] || (prev[name] = { high: false, low: false, hum: false, off: false });
+      const ts = time(r);
       const t = num_(r[3]), h = num_(r[4]);
       if (t !== "") { s.min = Math.min(s.min, t); s.max = Math.max(s.max, t); s.tSum += t; s.tN++; }
       if (h !== "") { s.hSum += h; s.hN++; }
@@ -776,6 +812,7 @@ function aggregate_(ss, sheetNames) {
       if (f.indexOf("OFFLINE") >= 0) {
         if (!p.off) s.off++;
         p.off = true;            // temperature / humidity state is unknown while offline: keep it
+        if (ts) s.hours[hourOf_(ts, tz)][3]++;
       } else {
         p.off = false;
         const high = f.indexOf("TEMP HIGH") >= 0;
@@ -785,10 +822,52 @@ function aggregate_(ss, sheetNames) {
         if (low && !p.low) s.low++;
         if (hum && !p.hum) s.hum++;
         p.high = high; p.low = low; p.hum = hum;
+
+        if (ts && (high || low || hum)) {
+          const hh = s.hours[hourOf_(ts, tz)];
+          if (high) hh[0]++;
+          if (low) hh[1]++;
+          if (hum) hh[2]++;
+        }
       }
     });
   });
   return stats;
+}
+
+function hours24_() {
+  const a = [];
+  for (let i = 0; i < 24; i++) a.push([0, 0, 0, 0]);
+  return a;
+}
+
+function hourOf_(ts, tz) { return Number(Utilities.formatDate(new Date(ts), tz, "H")); }
+
+/**
+ * Busy hours (>= ABN_HOUR_SHARE of the busiest hour) merged into periods, each with the abnormality
+ * that occurs most in it. ALL periods are listed, one per line, in time order:
+ *   "00:00-02:59 TEMP HIGH\n13:00-14:59 TEMP HIGH\n22:00-22:59 TEMP LOW"
+ * "" when nothing abnormal.
+ */
+function abnormalPeriods_(hours) {
+  const tot = hours.map(function (h) { return h[0] + h[1] + h[2] + h[3]; });
+  const max = Math.max.apply(null, tot);
+  if (max <= 0) return "";
+  const thr = Math.max(1, Math.ceil(max * ABN_HOUR_SHARE));
+  const lines = [];
+  let h = 0;
+  while (h < 24) {
+    if (tot[h] < thr) { h++; continue; }
+    let e = h;
+    while (e + 1 < 24 && tot[e + 1] >= thr) e++;
+    const cnt = [0, 0, 0, 0];
+    for (let k = h; k <= e; k++) for (let t = 0; t < 4; t++) cnt[t] += hours[k][t];
+    let best = 0;
+    for (let t = 1; t < 4; t++) if (cnt[t] > cnt[best]) best = t;
+    lines.push(pad2_(h) + ":00-" + pad2_(e) + ":59 " + ABN_TYPES[best]);
+    h = e + 1;
+  }
+  return lines.join("\n");
 }
 
 function toRows_(type, label, stats) {
@@ -797,7 +876,7 @@ function toRows_(type, label, stats) {
     return [type, label, name,
       s.tN ? s.min : "", s.tN ? s.max : "",
       s.tN ? s.tSum / s.tN : "", s.hN ? s.hSum / s.hN : "",
-      s.high, s.low, s.hum, s.off];
+      s.high, s.low, s.hum, s.off, abnormalPeriods_(s.hours)];
   });
 }
 
@@ -805,7 +884,7 @@ function toRows_(type, label, stats) {
 
 /**
  * Replace the rows of (type, key) with `rows` (when given), then apply the retention rules
- * and rewrite the whole sheet (it is small: today + this month's weeks + KEEP_MONTHS months).
+ * and rewrite the whole sheet (it is small: this month's rows + KEEP_MONTHS months).
  * Rows empty => only retention is applied (existing rows of that key are kept).
  */
 function upsertSummary_(ss, type, key, rows) {
@@ -825,16 +904,19 @@ function upsertSummary_(ss, type, key, rows) {
   writeSummary_(sh, all, lastR);
 }
 
-/** day = today only | week = weeks of the current month | month = last KEEP_MONTHS months. */
+/** First date inside a period label: "สัปดาห์ที่ 4 (2026-11-16 ~ 2026-11-22)" -> "2026-11-16"; "2026-11" -> "2026-11". */
+function keyOf_(label) {
+  const m = /\d{4}-\d{2}(-\d{2})?/.exec(String(label));
+  return m ? m[0] : String(label);
+}
+
+/** day / week rows = current month only | month rows = last KEEP_MONTHS months (finished months + the month-to-date row). */
 function pruneSummary_(rows, tz) {
-  const now = new Date();
-  const today = Utilities.formatDate(now, tz, J_DATE);
-  const month = Utilities.formatDate(now, tz, J_MONTH);
+  const month = Utilities.formatDate(new Date(), tz, J_MONTH);
   const cutoff = KEEP_MONTHS > 0 ? shiftMonth_(month, -(KEEP_MONTHS - 1)) : "";
   return rows.filter(function (r) {
     const label = String(r[1]);
-    if (r[0] === T_DAY) return label === today;
-    if (r[0] === T_WEEK) return label.slice(0, 7) === month;
+    if (r[0] === T_DAY || r[0] === T_WEEK) return keyOf_(label).slice(0, 7) === month;
     if (r[0] === T_MONTH) return !cutoff || label >= cutoff;
     return false;
   });
@@ -844,7 +926,7 @@ function sortSummary_(rows) {
   rows.sort(function (a, b) {
     const t = TYPE_ORDER[a[0]] - TYPE_ORDER[b[0]];
     if (t) return t;
-    const la = String(a[1]), lb = String(b[1]);
+    const la = keyOf_(a[1]), lb = keyOf_(b[1]);
     if (la !== lb) return la < lb ? 1 : -1;               // newest period first
     return String(a[2]).localeCompare(String(b[2]));      // then by device name
   });
@@ -857,28 +939,36 @@ function writeSummary_(sh, rows, oldLast) {
   if (clearTo >= 2) {
     sh.getRange(2, 1, clearTo - 1, n).clearContent().setBackground("#FFFFFF").setFontWeight("normal");
   }
-  if (rows.length === 0) return;
-
-  const range = sh.getRange(2, 1, rows.length, n);
-  range.setNumberFormats(rows.map(function () { return SUMMARY_FORMATS; }));
-  range.setValues(rows);
-  range.setBackgrounds(rows.map(function (r) {
-    const bg = summaryBg_(r);
-    return SUMMARY_FORMATS.map(function () { return bg; });
-  }));
-  sh.getRange(2, 1, rows.length, 1).setFontWeight("bold");
+  if (rows.length > 0) {
+    const range = sh.getRange(2, 1, rows.length, n);
+    range.setNumberFormats(rows.map(function () { return SUMMARY_FORMATS; }));
+    range.setValues(rows);
+    range.setBackgrounds(rows.map(function (r) {
+      const bg = summaryBg_(r);
+      return SUMMARY_FORMATS.map(function () { return bg; });
+    }));
+    range.setVerticalAlignment("top");
+    sh.getRange(2, 1, rows.length, 1).setFontWeight("bold");
+    sh.getRange(2, n, rows.length, 1).setWrapStrategy(SpreadsheetApp.WrapStrategy.WRAP);  // one period per line
+  }
+  // Cosmetic only: fit row heights to the multi-line cells (also shrinks rows left over from before)
+  try {
+    if (clearTo >= 2) sh.autoResizeRows(2, clearTo - 1);
+  } catch (err) {
+    console.error("autoResizeRows failed: " + err);
+  }
 }
 
 /** Day = green. Week = A/B alternating per week. Month = A/B alternating per month. */
 function summaryBg_(row) {
   const label = String(row[1]);
   if (row[0] === T_DAY) return DAY_BG;
-  if (row[0] === T_WEEK) return weekIndex_(label.slice(0, 10)) % 2 ? YELLOW_B : YELLOW_A;
+  if (row[0] === T_WEEK) return weekIndex_(keyOf_(label)) % 2 ? YELLOW_B : YELLOW_A;
   const monthNo = Number(label.slice(0, 4)) * 12 + Number(label.slice(5, 7));
   return monthNo % 2 ? MONTH_BG_B : MONTH_BG_A;
 }
 
-/** Monday-based week number of "yyyy-MM-dd" (consecutive weeks differ by 1). */
+/** 7-day-block number of "yyyy-MM-dd" (consecutive weeks differ by 1). */
 function weekIndex_(dateStr) {
   const p = dateStr.split("-");
   return Math.floor((Date.UTC(Number(p[0]), Number(p[1]) - 1, Number(p[2])) / 86400000 + 3) / 7);
@@ -979,7 +1069,7 @@ function reportSpec_() {
 
 function summarySpec_() {
   return { name: SUMMARY_SHEET, header: SUMMARY_HEADER, bg: "#E6F4EA", index: 0,
-           widths: [100, 190, 200, 130, 130, 130, 130, 120, 120, 150, 120], resetBody: true,
+           widths: [100, 190, 200, 130, 130, 130, 130, 120, 120, 150, 120, 260], resetBody: true,
            notes: summaryNotes_ };
 }
 
@@ -1069,12 +1159,9 @@ function readingsName_(d, tz) {
   return READINGS_PREFIX + "_" + Utilities.formatDate(d, tz, J_DAY);
 }
 
-function addDays_(d, n) { return new Date(d.getTime() + n * 86400000); }
+function dayName_(month, d) { return READINGS_PREFIX + "_" + month + "-" + pad2_(d); }
 
-function mondayOf_(d, tz) {
-  const u = Number(Utilities.formatDate(d, tz, "u")); // 1=Mon .. 7=Sun
-  return addDays_(d, -(u - 1));
-}
+function pad2_(n) { return n < 10 ? "0" + n : String(n); }
 
 function str_(v) { return v === null || v === undefined ? "" : String(v).trim(); }
 
