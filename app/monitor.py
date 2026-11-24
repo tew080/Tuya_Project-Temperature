@@ -54,10 +54,14 @@ def run(settings: Settings) -> None:
     channels = []
     if settings.line_token and settings.line_group_id:
         channels.append(LineNotifier(settings.line_token, settings.line_group_id))
+
+    telegram: TelegramNotifier | None = None
     if settings.telegram_token and settings.telegram_chat_id:
-        channels.append(TelegramNotifier(
+        telegram = TelegramNotifier(
             settings.telegram_token, settings.telegram_chat_id, settings.telegram_thread_id
-        ))
+        )
+        channels.append(telegram)
+
     notifier = MultiNotifier(channels)
     logger = create_logger(settings)
     heartbeat = Heartbeat(settings.heartbeat_url, settings.heartbeat_interval)
@@ -74,6 +78,10 @@ def run(settings: Settings) -> None:
             return
         print("Connected successfully!")
         logger.setup()  # never raises; monitoring continues if Sheets is unavailable
+
+        if telegram is not None:
+            telegram.start()  # background thread: answers the guide button within seconds
+
         if settings.line_token:
             print("LINE destination: Group chat")
         if settings.telegram_token:
@@ -191,6 +199,8 @@ def run(settings: Settings) -> None:
         print("\nMonitoring stopped.")
 
     finally:
+        if telegram is not None:
+            telegram.stop()
         print("Flushing pending log records...")
         try:
             logger.flush()
