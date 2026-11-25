@@ -3,9 +3,9 @@
 Polls Tuya T307 temperature/humidity sensors through Tuya Cloud and pushes
 **new alerts, ongoing-alert reminders, recovery notices and periodic status reports**
 to a LINE group (Flex Messages) and/or a Telegram chat (same content and layout).
-Readings (date/time, location, values, status) are logged to Google Sheets through Apps Script, which also builds a daily `Report` of abnormal events and a `Summary` (day / week / month).
+Readings (date/time, location, values, status) are logged to Google Sheets through Apps Script, which also builds a daily `Report` of abnormal events, a `Summary` (day / week / month) and an `Ack` history of acknowledgements.
 Every record is written to a local SQLite spool first, so nothing is lost while Google is unreachable.
-Telegram alerts for temperature problems and outages carry inline **guide buttons** (precaution pages hosted on Telegraph).
+Telegram alerts carry inline buttons: a **✅ รับทราบเหตุการณ์** (acknowledge) button on alarm messages, and **guide buttons** (precaution pages hosted on Telegraph) for temperature problems and outages.
 Supports up to 10 devices, each with independent alert state and optional per-device limits.
 
 🇹🇭 Thai version: [README.th.md](README.th.md)
@@ -35,6 +35,7 @@ tuya_monitor/
 │   ├── state.json           # Alarm latches, online state, start times, last report slot (survives restart, max 72 h)
 │   ├── telegraph.json       # Telegraph access token + guide page URLs/hashes (Telegram buttons; keep out of git)
 │   └── monitor.lock         # Single-instance lock
+├── version                  # Program version (currently 1.0.0)
 ├── README.md
 ├── README.th.md
 └── app/
@@ -44,10 +45,11 @@ tuya_monitor/
     ├── models.py            # Device, Reading, DeviceSnapshot, DeviceState
     ├── tuya_client.py       # Tuya Cloud connect, read_device / read_sensor, auto-reconnect
     ├── line_notifier.py     # Flex Message builder + LINE push (also holds the shared message text)
-    ├── telegram_notifier.py # Same message as HTML text + Telegram sendMessage + guide buttons (background listener)
+    ├── telegram_notifier.py # Same message as HTML text + Telegram sendMessage + guide and acknowledgement buttons (background listener)
     ├── guide_pages.py       # Precaution guide pages on Telegraph (targets of the Telegram buttons)
     ├── notifier.py          # Notifier interface + MultiNotifier (fan-out + delayed retry)
     ├── alerts.py            # Alert / ongoing / recovery / offline / read-fail logic + status report
+    ├── ack_store.py         # Acknowledgements (รับทราบ) of alarm episodes, shared by the Telegram listener and the main loop
     ├── data_logger.py       # Local SQLite spool, throttling, retry, idempotent batches
     ├── apps_script_logger.py # Backend A: Apps Script Web App
     ├── sheets_logger.py     # Backend B: Sheets API + service account
@@ -63,7 +65,7 @@ Call flow: `main.py` → `config.load_settings()` → `monitor.run()` →
 `TuyaClient.read_device()` → `alerts.process_device()` → `MultiNotifier.send_flex()` →
 `LineNotifier` / `TelegramNotifier`; readings and events go to the data logger (local spool first), which is flushed once per cycle.
 
-Each cycle: read every device → `process_read_ok` / `process_read_failure` → `process_device` → `send_connectivity` → `logger.flush()` → `notifier.retry_pending()` → `store.save()` → heartbeat ping. `monitor.run()` also starts the Telegram button listener thread (`TelegramNotifier.start()`).
+Each cycle: read every device → `process_read_ok` / `process_read_failure` → `process_device` → `ack_store.drain()` → `send_connectivity` → `logger.flush()` → `notifier.retry_pending()` → `store.save()` → heartbeat ping. `monitor.run()` also starts the Telegram button listener thread (`TelegramNotifier.start()`).
 
 ## Setup
 
@@ -123,7 +125,7 @@ All settings live in `.env` in the project root; the tables below list every key
 
 **Telegram setup:** create a bot with @BotFather, add it to the group (and allow it to post), send any message in the group, then open `https://api.telegram.org/bot<TOKEN>/getUpdates` to read `chat.id`.
 
-The Telegram guide buttons need no extra keys (see *Telegram guide buttons*), but the bot must not have a webhook set: the button listener uses `getUpdates` long polling.
+The Telegram buttons (acknowledgement and guide) need no extra keys (see *Telegram guide buttons* and *Acknowledgement button*), but the bot must not have a webhook set: the button listener uses `getUpdates` long polling.
 
 ### Devices (up to 10)
 
@@ -188,6 +190,28 @@ If the whole monitor stops (PC off, crash, hang, no internet) the pings stop and
 
 The ping (HTTP GET, any status below 400 counts as success) is sent only after a cycle in which at least one device was read successfully, and never more often than `HEARTBEAT_INTERVAL`. Failures and recovery are printed; the URL is removed from error text.
 
+### Acknowledgement (optional, Telegram only)
+
+| Key | Default | Description |
+|---|---|---|
+| `ACK_ENABLED` | `1` | `1` = show the **✅ รับทราบเหตุการณ์** button on alarm messages; `0` = no button |
+| `ACK_SUPPRESS_REPEAT` | `0` | `1` = after someone acknowledges, silence `[ONGOING]` reminders on all channels |
+| `ACK_RESUME_AFTER` | `1800` | Seconds without a new press before reminders resume (integer > 0) |
+| `ACK_PIN` | `0` | `1` = pin the episode's first message after the first acknowledgement (bot needs the *Pin messages* admin right) |
+| `ACK_UNPIN_ON_END` | `1` | `1` = unpin the message when the episode ends |
+| `TELEGRAM_STAFF` | – | `TelegramUserID=position` pairs separated by `;`, e.g. `123456789=พยาบาลวิชาชีพ;987654321=เภสัชกร`. User IDs are digits only |
+
+The flags accept only `0` or `1`. Example:
+
+```
+ACK_ENABLED=1
+ACK_SUPPRESS_REPEAT=0
+ACK_RESUME_AFTER=1800
+ACK_PIN=0
+ACK_UNPIN_ON_END=1
+TELEGRAM_STAFF=123456789=พยาบาลวิชาชีพ;987654321=เภสัชกร
+```
+
 ### Google Sheets logging (optional)
 
 | Key | Required | Description |
@@ -212,7 +236,7 @@ Two ways to write to a sheet; pick one. If both are configured, Apps Script is u
 4. **Deploy → New deployment → Web app**: *Execute as* **Me**, *Who has access* **Anyone** → authorize → copy the Web app URL (`.../exec`).
 5. In `.env`: `GOOGLE_APPS_SCRIPT_URL=<url>` and `GOOGLE_APPS_SCRIPT_TOKEN=<same secret>`.
 6. Set the spreadsheet time zone (**File → Settings**, e.g. `Asia/Bangkok`) to match yours: the script uses it to pick the daily `Readings_` tab, to decide what "today" is for `Report`, and for the summaries.
-7. In the Apps Script editor run `installTriggers` once (and authorize): it creates the hourly trigger that refreshes `Summary`. After updating from an older script version, also run `rebuildAllSummaries` once.
+7. In the Apps Script editor run `installTriggers` once and authorize it, including the permission to send e-mail. It creates an hourly trigger that refreshes `Summary` and a 10-minute check for incoming data (see *Stale data alarm*). After updating from an older script version, also run `rebuildAllSummaries` once.
 
 After editing `scrip.gs`, use **Deploy → Manage deployments → Edit → New version**; the URL stays the same.
 
@@ -226,7 +250,7 @@ Security: the URL alone does nothing — every request must carry the token (che
 2. Share the sheet (**Editor**) with the service account's `client_email`.
 3. `pip install "gspread>=6.0"` (not in `requirements.txt`), then set `GOOGLE_SHEET_ID` (ID or full URL) in `.env`.
 
-The `Readings`, `Events` and `Report` tabs (headers, `From`/`To`, summary formulas) are created automatically on connect. Unlike Option A, the `Events` tab is stored here: it receives every event (`STATUS REPORT`, `[ONGOING]`, `[RECOVERED]`, `DEVICE OFFLINE` …). In `Report`, `Alerts` counts `Events` rows whose name contains `TOO`, and `Offline Events` counts rows named exactly `DEVICE OFFLINE` (short connection losses). Text cells are written with a leading `'` so they are never evaluated as formulas. The `Report` header and per-device rows (up to 100) are rewritten at every start; your edited `From` / `To` values are kept.
+The `Readings`, `Events` and `Report` tabs (headers, `From`/`To`, summary formulas) are created automatically on connect. Unlike Option A, the `Events` tab is stored here: it receives every event (`STATUS REPORT`, `[ONGOING]`, `[RECOVERED]`, `DEVICE OFFLINE`, `ACKNOWLEDGED` …). In `Report`, `Alerts` counts `Events` rows whose name contains `TOO`, and `Offline Events` counts rows named exactly `DEVICE OFFLINE` (short connection losses). Text cells are written with a leading `'` so they are never evaluated as formulas. The `Report` header and per-device rows (up to 100) are rewritten at every start; your edited `From` / `To` values are kept.
 
 ### Tabs (created automatically)
 
@@ -236,13 +260,23 @@ Tabs built by the script (`scrip.gs`); headers and explanation blocks are in Tha
 |---|---|
 | `Readings_YYYY-MM-DD` | One tab per day (current month only). Columns: date-time, device name, device ID, temperature, humidity, status — one row per device every `LOG_INTERVAL`, plus an immediate row whenever that device's status changes. Status is `OK` or a comma-separated list of `TEMP LOW` / `TEMP HIGH` / `HUMIDITY HIGH`. While a device is offline (after confirmation) status = `OFFLINE` and the values are **blank**. Rows are colored in alternating yellow per batch, the status text by severity |
 | `YYYY-MM` | Raw archive of a finished month: the day tabs are merged into one tab (the row count is verified before the day tabs are deleted). Archives older than `KEEP_MONTHS` are deleted |
-| `Report` | **Today's** abnormal events only, newest first: a row is written only when a device's state changes (`TEMP LOW`, `TEMP HIGH`, `HUMIDITY HIGH`, `OFFLINE`, `TEMP RECOVERED`, `HUMIDITY RECOVERED`, `ONLINE`). Derived from `Readings` only, so `[ONGOING]` reminders are not repeated here. Cleared when a new day starts. Yellow rows = added by the latest update; a block on the right shows the current state of each device that had an event today |
-| `Summary` | Day / week / month statistics in one tab: min / max / avg temperature, avg humidity and the number of `Readings` rows with `TEMP HIGH`, `TEMP LOW`, `HUMIDITY HIGH`, `OFFLINE` per device. Rows: **day** = today only; **week** = Monday–Sunday weeks of the current month (clipped at the 1st, cleared when a new month starts); **month** = last `KEEP_MONTHS` months. Offline rows are excluded from min / max / avg. Counts are rows, not events (≈ time = count × `LOG_INTERVAL`) |
+| `Report` | **Today's** abnormal events only, newest first: a row is written only when a device's state changes (`TEMP LOW`, `TEMP HIGH`, `HUMIDITY HIGH`, `OFFLINE`, `TEMP RECOVERED`, `HUMIDITY RECOVERED`, `ONLINE`). Derived from `Readings` only, so `[ONGOING]` reminders are not repeated here. Cleared when a new day starts. Yellow rows = added by the latest update. Column **ผู้รับทราบ** lists who acknowledged the alarm in Telegram (name – position (time)). A block on the right shows the current state of each device that had an event today |
+| `Summary` | Day / week / month statistics in one tab. Columns: type, period, device, min / max / avg temperature, avg humidity, the number of **events** of TEMP HIGH, TEMP LOW, HUMIDITY HIGH and OFFLINE (counted once each time a device moves from normal to that state; an alarm already active when a period starts counts once in that period), and *abnormal periods* (busy hours of the day, e.g. `13:00-14:59 TEMP HIGH`). Rows, newest first: **day** = each day of the current week (Monday to today); **week** = each finished week of the current month, Monday–Sunday clipped to the month, replacing its daily rows; when 4 full weeks have finished they are merged into one month-to-date row (`1st ~ last Sunday`) and the day rows continue after it; **month** = last `KEEP_MONTHS` months (the whole month is written when it ends). Min / max / avg ignore OFFLINE rows. Refreshed hourly, and about one minute after the first data of a new day or after backlog data arrives |
+| `Ack` | Acknowledgements (รับทราบเหตุการณ์) of the current month, one row per person per alarm: time, device, device ID, alarm title, name, position, temperature, humidity. Filled from the `ACKNOWLEDGED` events. Older months move to `Ack_YYYY-MM` at month end |
+| `Ack_YYYY-MM` | Acknowledgement history of a finished month (same columns as `Ack`), kept `KEEP_MONTHS` months |
+| `Index` | Table of contents: sheets grouped with clickable links and a short description. Tabs are coloured and ordered automatically |
 
 Notes:
-- The program's `Events` batches are acknowledged but **not stored** by the Apps Script, because `Readings` already carries every state change. So there are no `STATUS REPORT`, `DEVICE OFFLINE` or `DEVICE ONLINE` rows in the sheet; offline shows as `OFFLINE` rows in `Readings` and as `OFFLINE` / `ONLINE` rows in `Report`.
+- In `Events` batches the Apps Script stores only `ACKNOWLEDGED` rows (in the `Ack` sheet, and as names in the `Report` column). Other events (`STATUS REPORT`, `DEVICE OFFLINE`, …) are acknowledged but not stored, because `Readings` already carries every state change. So offline shows as `OFFLINE` rows in `Readings` and as `OFFLINE` / `ONLINE` rows in `Report`.
 - `Summary` is refreshed by the hourly trigger (`installTriggers`) and about one minute after the first data of a new day, so the current day / week / month can lag by up to an hour.
-- Retention is set by `KEEP_MONTHS` in the script (default 12, current month included; `0` = never delete). Date-time cells use the spreadsheet time zone.
+- Retention is set by `KEEP_MONTHS` in the script (default 12, current month included; `0` = never delete). It also applies to the `Ack_YYYY-MM` archives. Date-time cells use the spreadsheet time zone.
+
+### Stale data alarm (e-mail)
+
+The Python program cannot report its own failure (PC off, crash, no internet), so the script watches for incoming data. Every 10 minutes `checkStaleData` checks when the last batch arrived. If nothing has arrived for longer than `max(20 min, 3 × LOG_INTERVAL)` (default 20 min with `LOG_INTERVAL` 300), it sends **one** e-mail titled `[Tuya Monitor] NO DATA for … min`. When data arrives again it sends `[Tuya Monitor] Data is arriving again`.
+
+- The e-mail goes to the spreadsheet owner, or to the address in the optional script property `ALERT_EMAIL`.
+- It is separate from LINE / Telegram: it reports that monitoring has stopped, not a temperature problem.
 
 ### Local durable spool
 
@@ -286,7 +320,7 @@ Set them in `.env` (see *Global limits and timing*); the built-in defaults in `a
 
 ## Behavior
 
-Messages are sent per device. Each message is a LINE Flex Message and/or a Telegram message with the title, location, device ID, temperature, humidity, connection state, detail text, timestamp and, for new alerts and `[ONGOING]` reminders, the precautions: a section at the bottom of the LINE message and guide buttons under the Telegram message (see *Telegram guide buttons*).
+Messages are sent per device. Each message is a LINE Flex Message and/or a Telegram message with the title, location, device ID, temperature, humidity, connection state, detail text, timestamp and, for new alerts and `[ONGOING]` reminders, the precautions: a section at the bottom of the LINE message and acknowledgement and guide buttons under the Telegram message (see *Telegram guide buttons* and *Acknowledgement button*).
 
 ### Temperature / humidity alerts
 
@@ -322,6 +356,7 @@ Messages are sent per device. Each message is a LINE Flex Message and/or a Teleg
 New alerts and `[ONGOING]` reminders for **temperature too low**, **temperature too high** and **device offline** carry an inline keyboard (not `[RECOVERED]`, `STATUS REPORT`, `HUMIDITY TOO HIGH` or `CANNOT READ DEVICE` messages):
 
 ```
+[✅ รับทราบเหตุการณ์]                          → records who acknowledged (see *Acknowledgement button*)
 [📋 ข้อควรปฏิบัติเบื้องต้น]                  → opens the guide page
 [⚡ ข้อควรปฏิบัติกรณีไฟฟ้าดับ]                → swaps the keyboard to:
       [ไฟฟ้าดับไม่เกิน 1 ชั่วโมง]               → opens the guide page
@@ -336,11 +371,24 @@ New alerts and `[ONGOING]` reminders for **temperature too low**, **temperature 
 - The guide text is Thai and should be reviewed by the hospital's drug/vaccine person before real use; every page ends with a note to follow the hospital's own guidelines and SOP. Edit `GUIDE_PAGES` in `guide_pages.py` and restart to change it.
 - LINE has no buttons: it shows the precaution lines (`PRECAUTION_LINES`) at the bottom of alert messages instead.
 
+### Acknowledgement button (Telegram)
+
+Alarm messages — new alarms and `[ONGOING]` reminders for temperature low/high, humidity, an offline sensor and *cannot read device* — carry a **✅ รับทราบเหตุการณ์** button (controlled by `ACK_ENABLED`). Each person presses it once to confirm they have seen the alarm:
+
+- The message is edited to list who acknowledged, e.g. `✅ รับทราบเหตุการณ์แล้ว` followed by `1. Name (@username) — position (14:25)`. The list also appears in later `[ONGOING]` reminders. The position comes from `TELEGRAM_STAFF`. Users not listed there are recorded as `ไม่ระบุตำแหน่ง` and their Telegram user ID is printed to the console (`Ack from unregistered user … id=…`, visible when the program runs in a terminal).
+- Each person counts once. Pressing again only shows that the alarm is already acknowledged, and any press restarts the quiet period of `ACK_SUPPRESS_REPEAT`.
+- With `ACK_SUPPRESS_REPEAT=1`, `[ONGOING]` reminders are silenced on **all** channels, LINE included, until `ACK_RESUME_AFTER` seconds pass after the last press. New alarms, `[RECOVERED]` messages and status reports are never silenced.
+- With `ACK_PIN=1` the first message of the episode is pinned after the first acknowledgement; with `ACK_UNPIN_ON_END=1` it is unpinned when the episode ends. The bot must be an admin with the *Pin messages* right.
+- Every acknowledgement is written to the Events log as `ACKNOWLEDGED` (stored with Option B, not with Option A).
+- The button state is kept in memory only. After a restart, or once the episode has ended, old buttons answer `ปุ่มนี้หมดอายุแล้ว` (expired), and the acknowledgement list of an alarm that is still active starts empty again.
+- The button also appears on the power-outage submenu, at the top.
+- LINE has no such button: acknowledgement works in Telegram only.
+
 ### Delivery, retry and state
 
 - Alert latches, timers and the Events log are updated only after at least one enabled channel accepts the message (LINE HTTP 200 / Telegram `ok: true`), so a failed push is retried on the next poll.
 - With both channels enabled, a message counts as delivered if either accepts it; every channel always receives it. A channel that missed a message while another delivered it keeps a small queue (up to 20 messages, dropped when older than 30 min) and later re-sends it prefixed with `[DELAYED]`, waiting 60 s between attempts while that channel is still down. If every channel fails, nothing is queued: the event is simply tried again on the next poll.
-- **State persistence**: alarm latches (`temp_low_alert` …), the real start times (`*_since`), the online/offline state (`online`, `offline_since`, `offline_alert_since`) and the last delivered report slot (`last_report_slot`) are saved to `data/state.json` after every cycle in which something changed (atomic write). After a restart the monitor restores them (file older than 72 h is ignored). A device that is still out of range continues the same episode instead of being announced as a brand-new alert; because the repeat timers are not saved, its next `[ONGOING]` reminder is sent on the first poll after the restart. Not saved: the confirmation counters (`ALERT_CONFIRM_POLLS`, offline and read-fail counters), the interval-mode report timer and the Telegram reply threads.
+- **State persistence**: alarm latches (`temp_low_alert` …), the real start times (`*_since`), the online/offline state (`online`, `offline_since`, `offline_alert_since`) and the last delivered report slot (`last_report_slot`) are saved to `data/state.json` after every cycle in which something changed (atomic write). After a restart the monitor restores them (file older than 72 h is ignored). A device that is still out of range continues the same episode instead of being announced as a brand-new alert; because the repeat timers are not saved, its next `[ONGOING]` reminder is sent on the first poll after the restart. Not saved: the confirmation counters (`ALERT_CONFIRM_POLLS`, offline and read-fail counters), the interval-mode report timer, the Telegram reply threads and the acknowledgement list.
 - Single-instance lock (`data/monitor.lock`) prevents a second copy from running and duplicating alerts/rows.
 
 ### Other details
@@ -366,6 +414,7 @@ New alerts and `[ONGOING]` reminders for **temperature too low**, **temperature 
 | `TUYA_… must be a number` / `must be lower than` | Limit keys (global and per-device): numeric values, min below max, humidity 0–100 |
 | `POLL_INTERVAL` / `ALERT_REPEAT_INTERVAL` / … `must be an integer` / `greater than 0` | Use whole numbers greater than 0 (or ≥ 0 for `OFFLINE_ALERT_AFTER`) |
 | `REPORT_TIMES must be HH:MM …` / `REPORT_CATCHUP must be at least POLL_INTERVAL` / `REPORT_ALL must be 0 or 1` | `REPORT_TIMES`: `HH:MM` values separated by commas; `REPORT_CATCHUP` ≥ `POLL_INTERVAL`; `REPORT_ALL`: 0 or 1 |
+| `ACK_… must be 0 or 1` / `ACK_RESUME_AFTER must be greater than 0` / `TELEGRAM_STAFF must look like …` | Flags take `0` or `1`; `ACK_RESUME_AFTER` a whole number > 0; `TELEGRAM_STAFF` as `TelegramUserID=position;…` |
 | `HEARTBEAT_URL must start with https://` | Use a full URL starting with `https://` (or `http://`) |
 | `Tuya API Error` | Access ID/Secret, endpoint region, device linked to the cloud project |
 | `Attempting to reconnect to Tuya Cloud…` / `Tuya reconnect failed` | Network connection or credentials; the program keeps retrying |
@@ -377,6 +426,7 @@ New alerts and `[ONGOING]` reminders for **temperature too low**, **temperature 
 | `Telegram Error ... 429` | Rate limit; retried on the next poll when the wait is longer than 10 s |
 | `Telegram poll error (retry soon)` / `HTTP 409` | Guide-button listener: the bot has a webhook set, or another program polls the same bot token. Delete the webhook / stop the other poller |
 | `Guide pages (Telegraph) not ready, will retry` | telegra.ph unreachable; retried at most once a minute when an alert needs the buttons. Buttons without a page are left out |
+| Telegram alarm has no ✅ button | Only new / `[ONGOING]` alarms (temperature, humidity, offline, cannot read) get it, and only with `ACK_ENABLED=1`. Recovery messages and status reports never have it |
 | Telegram alert has no guide buttons | Buttons exist only on new / `[ONGOING]` alerts for low temperature, high temperature and offline. Check the log for Telegraph errors and `data/telegraph.json` |
 | `Apps Script ... unauthorized` | `GOOGLE_APPS_SCRIPT_TOKEN` must equal script property `API_TOKEN` |
 | `Response is not JSON` | Redeploy the Web App: Execute as **Me**, access **Anyone**; use the `/exec` URL |
@@ -386,6 +436,11 @@ New alerts and `[ONGOING]` reminders for **temperature too low**, **temperature 
 | `Google Sheets unavailable` | (Option B) Sheets API enabled, sheet shared with `client_email` as Editor, correct `GOOGLE_SHEET_ID`, JSON path, `gspread` installed |
 | `Google service account file not found` | Check `GOOGLE_SERVICE_ACCOUNT_FILE` |
 | `… unavailable (monitoring continues, retry in 60s)` / `write failed (will retry)` | Logging backend problem; data stays in the local spool and is retried |
+| `ปุ่มนี้หมดอายุแล้ว` (button expired) | Normal after a restart or once the episode has ended. New alarms get fresh buttons |
+| `Pin failed: the bot must be an admin …` / `Unpin failed` | Give the bot the admin right *Pin messages* in the group, or set `ACK_PIN=0` |
+| `Ack from unregistered user` | Add that person's Telegram user ID (printed in the console) to `TELEGRAM_STAFF` |
+| e-mail `NO DATA for … min` | The Python program has stopped, the PC is off or there is no internet. Check the PC, the internet and `log/monitor.log`. One e-mail per outage |
+| Ack button pressed but `Ack` sheet stays empty (Option A) | Redeploy the script as **New version** after an update, and check that `log/monitor.log` shows no `Apps Script error` |
 | `Another monitor instance is already running` | Only one instance is allowed; stop the other one first |
 | Little or nothing in `log/monitor.log` | Expected: it keeps only startup / recovery lines and problems. Run `python main.py` in a terminal to see every line |
 | `Sensor data is incomplete` | Data point codes differ from `va_temperature` / `va_humidity` |
