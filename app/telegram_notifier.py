@@ -14,10 +14,13 @@ The power-outage submenu and the acknowledgement use callback buttons.
 After an acknowledgement the names are listed under the message and, with ACK_PIN=1,
 the episode's first message is pinned until the episode ends.
 The Google Sheet link (SHEET_URL) is a clickable text line inside the message.
+Reply anchors and pins of running alarms are cached in data/telegram_cache.json, so
+a restart does not break the start -> ongoing -> recovered reply thread.
 """
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 from collections import OrderedDict
@@ -42,6 +45,8 @@ LONG_POLL_SECONDS = 25          # getUpdates waits up to this long for a button 
 POLL_BACKOFF = 5                # seconds to wait after a polling error
 GUIDE_RETRY_INTERVAL = 60       # seconds between attempts to (re)create guide pages
 GUIDE_STORE = Path(__file__).resolve().parent.parent / "data" / "telegraph.json"
+CACHE_FILE = Path(__file__).resolve().parent.parent / "data" / "telegram_cache.json"
+CACHE_MAX_AGE = 72 * 3600       # seconds; same limit as the saved alarm state (state_store.py)
 
 CB_POWER = "g:power"
 CB_BACK = "g:back"
@@ -161,6 +166,101 @@ def build_message(
     return "\n".join(lines)[:MAX_MESSAGE_LENGTH]
 
 
+class _EpisodeCache:
+    """Reply anchors (start message of an alarm) and pinned messages, per episode.
+
+    Kept in a small JSON file so a restart during an alarm does not lose the reply thread
+    (start -> [ONGOING] -> [RECOVERED]) or forget which message has to be unpinned.
+    Used by the main loop and the listener thread, so everything is behind a lock.
+    Entries older than CACHE_MAX_AGE, or written for another chat, are ignored.
+    A broken file never stops the monitor: the cache just starts empty.
+    """
+
+    def __init__(self, path: Path, chat_id: str) -> None:
+        self._path = Path(path)
+        self._chat_id = str(chat_id)
+        self._lock = threading.Lock()
+        self._data: dict[str, dict[str, dict]] = {"anchors": {}, "pinned": {}}
+        self._load()
+
+    def _load(self) -> None:
+        try:
+            raw = json.loads(self._path.read_text(encoding="utf-8"))
+            if str(raw.get("chat_id")) != self._chat_id:
+                return
+            now = time.time()
+            for kind in self._data:
+                for episode, entry in (raw.get(kind) or {}).items():
+                    if (
+                        isinstance(entry, dict)
+                        and isinstance(entry.get("id"), int)
+                        and now - float(entry.get("at", 0)) <= CACHE_MAX_AGE
+                    ):
+                        self._data[kind][episode] = {"id": entry["id"], "at": float(entry["at"])}
+            anchors, pinned = len(self._data["anchors"]), len(self._data["pinned"])
+            if anchors or pinned:
+                print(f"Telegram cache restored: {anchors} reply thread(s), {pinned} pinned")
+        except FileNotFoundError:
+            pass
+        except Exception as error:  # corrupt file must never stop the monitor
+            print(f"Could not read Telegram cache (starting empty): {error!r}")
+            self._data = {"anchors": {}, "pinned": {}}
+
+    def _save(self) -> None:  # caller holds the lock
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._path.with_suffix(".tmp")
+            tmp.write_text(
+                json.dumps({"chat_id": self._chat_id, **self._data}, ensure_ascii=False, indent=1),
+                encoding="utf-8",
+            )
+            os.replace(tmp, self._path)  # atomic: never leaves a half-written file
+        except OSError as error:
+            print(f"Could not save Telegram cache: {error!r}")
+
+    def _put(self, kind: str, episode: str, message_id: int) -> None:  # caller holds the lock
+        now = time.time()
+        for table in self._data.values():  # drop expired entries of episodes that never ended
+            for key in [k for k, e in table.items() if now - e["at"] > CACHE_MAX_AGE]:
+                del table[key]
+        self._data[kind][episode] = {"id": message_id, "at": now}
+        self._save()
+
+    def _pop(self, kind: str, episode: str) -> int | None:  # caller holds the lock
+        entry = self._data[kind].pop(episode, None)
+        if entry is not None:
+            self._save()
+        return entry["id"] if entry else None
+
+    # reply anchors
+    def anchor(self, episode: str) -> int | None:
+        with self._lock:
+            entry = self._data["anchors"].get(episode)
+            return entry["id"] if entry else None
+
+    def set_anchor(self, episode: str, message_id: int) -> None:
+        with self._lock:
+            self._put("anchors", episode, message_id)
+
+    def drop_anchor(self, episode: str) -> None:
+        with self._lock:
+            self._pop("anchors", episode)
+
+    # pinned messages
+    def claim_pin(self, episode: str, message_id: int) -> bool:
+        """True = the caller may pin now; False = this episode is already pinned."""
+        with self._lock:
+            if episode in self._data["pinned"]:
+                return False
+            self._put("pinned", episode, message_id)
+            return True
+
+    def release_pin(self, episode: str) -> int | None:
+        """Forget a pin (failed pin call, or episode ended). Returns the message that was pinned."""
+        with self._lock:
+            return self._pop("pinned", episode)
+
+
 class TelegramNotifier:
     def __init__(
         self,
@@ -177,7 +277,7 @@ class TelegramNotifier:
         self._url = f"{TELEGRAM_API}/bot{token}/sendMessage"
         self._session = requests.Session()        # used by the main loop only
         self._poll_session = requests.Session()   # used by the listener thread only
-        self._anchors: dict[str, int] = {}        # alarm episode -> start message_id
+        self._cache = _EpisodeCache(CACHE_FILE, str(chat_id))   # episode -> start / pinned message_id
         self._failing = False
         self._update_offset = 0
         self._stop = threading.Event()
@@ -190,7 +290,6 @@ class TelegramNotifier:
         self._sheet_all = sheet_all      # True: also on reports / recovery messages
         self._ctx: OrderedDict[int, _MsgCtx] = OrderedDict()   # message_id -> context
         self._ctx_lock = threading.Lock()
-        self._pinned: dict[str, int] = {}         # episode -> pinned message_id
 
     # ── lifecycle ─────────────────────────────────────────────────────────
 
@@ -296,7 +395,7 @@ class TelegramNotifier:
 
         anchor = None
         if episode and phase in ("ongoing", "end"):
-            anchor = self._anchors.get(episode)
+            anchor = self._cache.anchor(episode)
         if anchor is not None:
             payload["reply_to_message_id"] = anchor
             payload["allow_sending_without_reply"] = True
@@ -309,14 +408,15 @@ class TelegramNotifier:
             )
         if accepted and episode:
             if phase == "start" and message_id is not None:
-                self._anchors[episode] = message_id
+                self._cache.set_anchor(episode, message_id)
             elif phase == "end":
-                self._anchors.pop(episode, None)
+                self._cache.drop_anchor(episode)
                 self._forget_episode(episode)
+                pinned = self._cache.release_pin(episode)   # always forget: the next alarm may pin again
                 if self._acks is not None:
                     self._acks.clear(episode)
-                    if self._acks.cfg.unpin_on_end:
-                        self._unpin_episode(episode)
+                    if self._acks.cfg.unpin_on_end and pinned is not None:
+                        self._unpin_message(pinned, episode)
         return accepted
 
     def _post(self, payload: dict, label: str) -> tuple[bool, int | None]:
@@ -383,31 +483,22 @@ class TelegramNotifier:
 
     def _pin_episode(self, episode: str, pressed_id: int | None) -> None:
         """Pin the episode's first message (listener thread, after an acknowledgement)."""
-        target = self._anchors.get(episode) or pressed_id
-        if target is None:
-            return
-        with self._ctx_lock:
-            if episode in self._pinned:      # already pinned
-                return
-            self._pinned[episode] = target
+        target = self._cache.anchor(episode) or pressed_id
+        if target is None or not self._cache.claim_pin(episode, target):
+            return                           # nothing to pin, or already pinned
         body = self._api("pinChatMessage", {
             "chat_id": self._chat_id,
             "message_id": target,
             "disable_notification": True,
         })
         if body is None:                     # failed: the next press may try again
-            with self._ctx_lock:
-                self._pinned.pop(episode, None)
+            self._cache.release_pin(episode)
             print("Pin failed: the bot must be an admin with the 'Pin messages' right")
         else:
             print(f"Pinned message {target} for {episode}")
 
-    def _unpin_episode(self, episode: str) -> None:
+    def _unpin_message(self, target: int, episode: str) -> None:
         """Unpin when the episode ends (main loop: uses the main session)."""
-        with self._ctx_lock:
-            target = self._pinned.pop(episode, None)
-        if target is None:
-            return
         try:
             response = self._session.post(
                 f"{TELEGRAM_API}/bot{self._token}/unpinChatMessage",
