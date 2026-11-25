@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import time
 
+from .ack_store import AckStore
 from .alerts import (
     process_device, process_read_failure, process_read_ok, send_connectivity,
 )
@@ -51,6 +52,7 @@ def run(settings: Settings) -> None:
         settings.tuya_access_id,
         settings.tuya_access_secret,
     )
+    ack_store = AckStore(settings.ack)
     channels = []
     if settings.line_token and settings.line_group_id:
         channels.append(LineNotifier(settings.line_token, settings.line_group_id))
@@ -58,11 +60,12 @@ def run(settings: Settings) -> None:
     telegram: TelegramNotifier | None = None
     if settings.telegram_token and settings.telegram_chat_id:
         telegram = TelegramNotifier(
-            settings.telegram_token, settings.telegram_chat_id, settings.telegram_thread_id
+            settings.telegram_token, settings.telegram_chat_id,
+            settings.telegram_thread_id, ack_store,
         )
         channels.append(telegram)
 
-    notifier = MultiNotifier(channels)
+    notifier = MultiNotifier(channels, ack_store)
     logger = create_logger(settings)
     heartbeat = Heartbeat(settings.heartbeat_url, settings.heartbeat_interval)
     store = StateStore(STATE_FILE)
@@ -88,6 +91,13 @@ def run(settings: Settings) -> None:
             print("Telegram destination: Chat " + str(settings.telegram_chat_id))
         if settings.heartbeat_url:
             print("Heartbeat: enabled")
+        ack = settings.ack
+        if ack.enabled:
+            print(
+                f"Acknowledge button: on | suppress repeats: "
+                f"{f'{ack.resume_after}s' if ack.suppress_repeat else 'off'} | "
+                f"pin: {'on' if ack.pin else 'off'} | staff registered: {len(ack.staff)}"
+            )
         print(f"Configured devices: {len(settings.devices)}")
         timing = settings.timing
         schedule = (
@@ -179,6 +189,8 @@ def run(settings: Settings) -> None:
                 else:
                     consecutive_failures = 0
 
+                for done in ack_store.drain():  # acknowledgements -> Events sheet
+                    logger.log_event(done.device, done.reading, "ACKNOWLEDGED", done.detail)
                 send_connectivity(connectivity, logger)
                 logger.flush()
                 notifier.retry_pending()
@@ -203,6 +215,8 @@ def run(settings: Settings) -> None:
             telegram.stop()
         print("Flushing pending log records...")
         try:
+            for done in ack_store.drain():
+                logger.log_event(done.device, done.reading, "ACKNOWLEDGED", done.detail)
             logger.flush()
         except Exception as error:
             print("Final flush error (records stay in the local spool):", error)

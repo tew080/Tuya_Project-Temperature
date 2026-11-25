@@ -4,7 +4,7 @@ from __future__ import annotations
 import math
 import os
 import re
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import time as dt_time
 from pathlib import Path
 
@@ -48,6 +48,16 @@ class DataLogConfig:
 
 
 @dataclass(frozen=True)
+class AckConfig:
+    enabled: bool = True              # ACK_ENABLED: show the "รับทราบเหตุการณ์" button
+    suppress_repeat: bool = False     # ACK_SUPPRESS_REPEAT: stay quiet after an acknowledgement
+    resume_after: int = 30 * 60       # ACK_RESUME_AFTER: seconds of silence, then alert again
+    pin: bool = False                 # ACK_PIN: pin the event after the first acknowledgement
+    unpin_on_end: bool = True         # ACK_UNPIN_ON_END: unpin when the event ends
+    staff: dict[str, str] = field(default_factory=dict)   # Telegram user id -> position
+
+
+@dataclass(frozen=True)
 class Settings:
     tuya_access_id: str
     tuya_access_secret: str
@@ -63,6 +73,7 @@ class Settings:
     telegram_thread_id: int | None = None
     heartbeat_url: str | None = None    # external dead-man's-switch ping URL (optional)
     heartbeat_interval: int = 300
+    ack: AckConfig = field(default_factory=AckConfig)
 
 
 def _load_device_thresholds(number: int, base: Thresholds) -> Thresholds | None:
@@ -323,6 +334,37 @@ def _load_heartbeat_url() -> str | None:
     return url
 
 
+def _load_staff() -> dict[str, str]:
+    """TELEGRAM_STAFF="123456789=พยาบาลวิชาชีพ;987654321=เภสัชกร" (user id -> position)."""
+    raw = _env("TELEGRAM_STAFF")
+    staff: dict[str, str] = {}
+    for part in (raw or "").split(";"):
+        part = part.strip()
+        if not part:
+            continue
+        user_id, sep, position = part.partition("=")
+        user_id, position = user_id.strip(), position.strip()
+        if not sep or not user_id.isdigit() or not position:
+            raise ValueError(
+                "TELEGRAM_STAFF must look like 123456789=ตำแหน่ง;987654321=ตำแหน่ง, "
+                f"got: {part!r}"
+            )
+        staff[user_id] = position
+    return staff
+
+
+def _load_ack() -> AckConfig:
+    base = AckConfig()
+    return AckConfig(
+        enabled=_flag("ACK_ENABLED", base.enabled),
+        suppress_repeat=_flag("ACK_SUPPRESS_REPEAT", base.suppress_repeat),
+        resume_after=_positive("ACK_RESUME_AFTER", base.resume_after),
+        pin=_flag("ACK_PIN", base.pin),
+        unpin_on_end=_flag("ACK_UNPIN_ON_END", base.unpin_on_end),
+        staff=_load_staff(),
+    )
+
+
 def load_settings() -> Settings:
     """Load .env (project root first, then default lookup) and validate required keys."""
     load_dotenv(ROOT_DIR / ".env")
@@ -363,4 +405,5 @@ def load_settings() -> Settings:
         telegram_thread_id=_load_thread_id(),
         heartbeat_url=_load_heartbeat_url(),
         heartbeat_interval=_positive("HEARTBEAT_INTERVAL", Settings.heartbeat_interval),
+        ack=_load_ack(),
     )

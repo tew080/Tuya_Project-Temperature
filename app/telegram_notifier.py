@@ -1,6 +1,7 @@
-"""Telegram Bot API: message builder, sender, and the guide buttons.
+"""Telegram Bot API: message builder, sender, the guide buttons and acknowledgements.
 
 Alerts for outages and temperature problems carry an inline keyboard:
+  [✅ รับทราบเหตุการณ์]                    -> records who acknowledged (ACK_ENABLED=1)
   [📋 ข้อควรปฏิบัติเบื้องต้น]              -> opens guide page in Telegram
   [⚡ ข้อควรปฏิบัติกรณีไฟฟ้าดับ]            -> swaps the keyboard to:
         [ไฟฟ้าดับไม่เกิน 1 ชั่วโมง]          -> opens guide page
@@ -9,19 +10,24 @@ Alerts for outages and temperature problems carry an inline keyboard:
   [🧊 ข้อควรปฏิบัติกรณีตู้เย็นเก็บวัคซีนเสีย] -> opens guide page
 
 Guide buttons are URL buttons (Telegram opens them in its in-app browser).
-Only the power-outage submenu uses callback buttons, which swap the keyboard.
+The power-outage submenu and the acknowledgement use callback buttons.
+After an acknowledgement the names are listed under the message and, with ACK_PIN=1,
+the episode's first message is pinned until the episode ends.
 """
 from __future__ import annotations
 
 import json
 import threading
 import time
+from collections import OrderedDict
+from dataclasses import dataclass
 from datetime import datetime
 from html import escape
 from pathlib import Path
 
 import requests
 
+from .ack_store import Ack, AckStore
 from .guide_pages import GUIDE_PAGES, GuidePages
 from .line_notifier import BRAND_HEADER, FOOTER_TEXT
 from .models import Device, Reading
@@ -38,6 +44,9 @@ GUIDE_STORE = Path(__file__).resolve().parent.parent / "data" / "telegraph.json"
 
 CB_POWER = "g:power"
 CB_BACK = "g:back"
+CB_ACK = "ack"                  # constant: the episode is looked up from the message id
+ACK_BUTTON = "✅ รับทราบเหตุการณ์"
+MAX_TRACKED_MESSAGES = 200      # messages whose buttons stay usable
 
 # Telegram has no per-message colors: the LINE header color becomes a status emoji.
 COLOR_EMOJI = {
@@ -55,6 +64,18 @@ SEPARATOR = "──────────────"
 GUIDE_EPISODE_SUFFIXES = (":offline", ":temp_low", ":temp_high")
 
 
+@dataclass(frozen=True)
+class _MsgCtx:
+    """What the listener thread needs to know about a sent alert message."""
+    episode: str | None
+    device: Device
+    reading: Reading | None
+    title: str
+    text: str          # message body without the acknowledgement list
+    guides: bool       # message carries the guide buttons
+    ack: bool          # message carries the acknowledgement button
+
+
 def guide_needed(episode: str | None, phase: str) -> bool:
     """Buttons only for outage / temperature alarms, never for recovery or reports."""
     return phase != "end" and bool(episode) and episode.endswith(GUIDE_EPISODE_SUFFIXES)
@@ -65,22 +86,30 @@ def _url_button(text: str, urls: dict[str, str], key: str) -> dict | None:
     return {"text": text, "url": url} if url else None
 
 
+def _ack_button(show: bool) -> dict | None:
+    return {"text": ACK_BUTTON, "callback_data": CB_ACK} if show else None
+
+
 def _keyboard(*rows: list[dict | None]) -> dict:
     """Drop buttons whose page is not ready, and drop empty rows."""
     kept = [[b for b in row if b is not None] for row in rows]
     return {"inline_keyboard": [row for row in kept if row]}
 
 
-def main_keyboard(urls: dict[str, str]) -> dict:
-    return _keyboard(
-        [_url_button("📋 ข้อควรปฏิบัติเบื้องต้น", urls, "basic")],
-        [{"text": "⚡ ข้อควรปฏิบัติกรณีไฟฟ้าดับ", "callback_data": CB_POWER}],
-        [_url_button("🧊 ข้อควรปฏิบัติกรณีตู้เย็นเก็บวัคซีนเสีย", urls, "fridge")],
-    )
+def main_keyboard(urls: dict[str, str], ack: bool = False, guides: bool = True) -> dict:
+    rows: list[list[dict | None]] = [[_ack_button(ack)]]
+    if guides:
+        rows += [
+            [_url_button("📋 ข้อควรปฏิบัติเบื้องต้น", urls, "basic")],
+            [{"text": "⚡ ข้อควรปฏิบัติกรณีไฟฟ้าดับ", "callback_data": CB_POWER}],
+            [_url_button("🧊 ข้อควรปฏิบัติกรณีตู้เย็นเก็บวัคซีนเสีย", urls, "fridge")],
+        ]
+    return _keyboard(*rows)
 
 
-def power_keyboard(urls: dict[str, str]) -> dict:
+def power_keyboard(urls: dict[str, str], ack: bool = False) -> dict:
     return _keyboard(
+        [_ack_button(ack)],
         [_url_button("ไฟฟ้าดับไม่เกิน 1 ชั่วโมง", urls, "power_short")],
         [_url_button("ไฟฟ้าดับเกิน 1 ชั่วโมง", urls, "power_long")],
         [{"text": "⬅ กลับ", "callback_data": CB_BACK}],
@@ -128,7 +157,13 @@ def build_message(
 
 
 class TelegramNotifier:
-    def __init__(self, token: str, chat_id: str, thread_id: int | None = None) -> None:
+    def __init__(
+        self,
+        token: str,
+        chat_id: str,
+        thread_id: int | None = None,
+        acks: AckStore | None = None,
+    ) -> None:
         self._token = token
         self._chat_id = chat_id
         self._thread_id = thread_id
@@ -142,6 +177,11 @@ class TelegramNotifier:
         self._thread: threading.Thread | None = None
         self._guides = GuidePages(GUIDE_STORE)
         self._last_guide_try = float("-inf")
+        # acknowledgements (shared between the main loop and the listener thread)
+        self._acks = acks
+        self._ctx: OrderedDict[int, _MsgCtx] = OrderedDict()   # message_id -> context
+        self._ctx_lock = threading.Lock()
+        self._pinned: dict[str, int] = {}         # episode -> pinned message_id
 
     # ── lifecycle ─────────────────────────────────────────────────────────
 
@@ -171,6 +211,38 @@ class TelegramNotifier:
         self._last_guide_try = now
         self._guides.ensure()
 
+    # ── message context (for acknowledgements) ────────────────────────────
+
+    def _remember(self, message_id: int, ctx: _MsgCtx) -> None:
+        with self._ctx_lock:
+            self._ctx[message_id] = ctx
+            while len(self._ctx) > MAX_TRACKED_MESSAGES:
+                self._ctx.popitem(last=False)
+
+    def _recall(self, message_id: int | None) -> _MsgCtx | None:
+        if message_id is None:
+            return None
+        with self._ctx_lock:
+            return self._ctx.get(message_id)
+
+    def _forget_episode(self, episode: str) -> None:
+        """After recovery the old buttons expire: a late press must not touch a new alarm."""
+        with self._ctx_lock:
+            for message_id in [m for m, c in self._ctx.items() if c.episode == episode]:
+                del self._ctx[message_id]
+
+    def _ack_block(self, episode: str | None) -> str:
+        acks = self._acks.acks(episode) if self._acks else []
+        if not acks:
+            return ""
+        lines = [SEPARATOR, "✅ <b>รับทราบเหตุการณ์แล้ว</b>"]
+        for number, ack in enumerate(acks, 1):
+            lines.append(
+                f"{number}. {_esc(ack.name)} — {_esc(ack.position)} "
+                f"<i>({ack.ts:%H:%M})</i>"
+            )
+        return "\n" + "\n".join(lines)
+
     # ── sending ───────────────────────────────────────────────────────────
 
     def _redact(self, text: object) -> str:
@@ -192,20 +264,25 @@ class TelegramNotifier:
         """Send one message. Return True only when Telegram accepts it.
 
         phase "start" remembers the message for `episode`; "ongoing" and "end"
-        reply to it, and "end" forgets it.
+        reply to it, and "end" forgets it (and unpins it).
         """
+        text = build_message(device, title, color, reading, detail, online)
+        ack_on = self._acks is not None and self._acks.wants_button(episode, phase)
+        guides_on = guide_needed(episode, phase)
+
         payload: dict = {
             "chat_id": self._chat_id,
-            "text": build_message(device, title, color, reading, detail, online),
+            "text": (text + (self._ack_block(episode) if ack_on else ""))[:MAX_MESSAGE_LENGTH],
             "parse_mode": "HTML",
             "disable_web_page_preview": True,
         }
         if self._thread_id is not None:
             payload["message_thread_id"] = self._thread_id
 
-        if guide_needed(episode, phase):
-            self._refresh_guides()
-            payload["reply_markup"] = main_keyboard(self._guides.urls)
+        if guides_on or ack_on:
+            if guides_on:
+                self._refresh_guides()
+            payload["reply_markup"] = main_keyboard(self._guides.urls, ack_on, guides_on)
 
         anchor = None
         if episode and phase in ("ongoing", "end"):
@@ -215,11 +292,21 @@ class TelegramNotifier:
             payload["allow_sending_without_reply"] = True
 
         accepted, message_id = self._post(payload, f"{device.name} | {title}")
+        if accepted and message_id is not None and (guides_on or ack_on):
+            self._remember(
+                message_id,
+                _MsgCtx(episode, device, reading, title, text, guides_on, ack_on),
+            )
         if accepted and episode:
             if phase == "start" and message_id is not None:
                 self._anchors[episode] = message_id
             elif phase == "end":
                 self._anchors.pop(episode, None)
+                self._forget_episode(episode)
+                if self._acks is not None:
+                    self._acks.clear(episode)
+                    if self._acks.cfg.unpin_on_end:
+                        self._unpin_episode(episode)
         return accepted
 
     def _post(self, payload: dict, label: str) -> tuple[bool, int | None]:
@@ -282,6 +369,48 @@ class TelegramNotifier:
             return None
         return body
 
+    # ── pinning ───────────────────────────────────────────────────────────
+
+    def _pin_episode(self, episode: str, pressed_id: int | None) -> None:
+        """Pin the episode's first message (listener thread, after an acknowledgement)."""
+        target = self._anchors.get(episode) or pressed_id
+        if target is None:
+            return
+        with self._ctx_lock:
+            if episode in self._pinned:      # already pinned
+                return
+            self._pinned[episode] = target
+        body = self._api("pinChatMessage", {
+            "chat_id": self._chat_id,
+            "message_id": target,
+            "disable_notification": True,
+        })
+        if body is None:                     # failed: the next press may try again
+            with self._ctx_lock:
+                self._pinned.pop(episode, None)
+            print("Pin failed: the bot must be an admin with the 'Pin messages' right")
+        else:
+            print(f"Pinned message {target} for {episode}")
+
+    def _unpin_episode(self, episode: str) -> None:
+        """Unpin when the episode ends (main loop: uses the main session)."""
+        with self._ctx_lock:
+            target = self._pinned.pop(episode, None)
+        if target is None:
+            return
+        try:
+            response = self._session.post(
+                f"{TELEGRAM_API}/bot{self._token}/unpinChatMessage",
+                json={"chat_id": self._chat_id, "message_id": target},
+                timeout=REQUEST_TIMEOUT,
+            )
+            if response.status_code != 200:
+                print("Unpin failed:", response.status_code, self._redact(response.text[:200]))
+            else:
+                print(f"Unpinned message {target} for {episode}")
+        except requests.RequestException as error:
+            print("Unpin error:", self._redact(error))
+
     # ── button handling (background thread) ───────────────────────────────
 
     def _poll_loop(self) -> None:
@@ -328,18 +457,70 @@ class TelegramNotifier:
             self._answer_callback(query_id)
             return
 
+        data = query.get("data") or ""
+        message_id = message.get("message_id")
+
+        if data == CB_ACK:
+            self._handle_ack(query, query_id, message_id)
+            return
+
         # Stop the loading spinner first, so the button responds immediately.
         self._answer_callback(query_id)
-
-        data = query.get("data")
-        alert_id = message.get("message_id")
+        ctx = self._recall(message_id)
+        ack = bool(ctx and ctx.ack)
         if data == CB_POWER:
-            self._set_keyboard(alert_id, power_keyboard(self._guides.urls))
+            self._set_keyboard(message_id, power_keyboard(self._guides.urls, ack))
         elif data == CB_BACK:
-            self._set_keyboard(alert_id, main_keyboard(self._guides.urls))
+            self._set_keyboard(message_id, main_keyboard(self._guides.urls, ack))
 
-    def _answer_callback(self, query_id: str) -> None:
-        self._api("answerCallbackQuery", {"callback_query_id": query_id})
+    def _handle_ack(self, query: dict, query_id: str, message_id: int | None) -> None:
+        ctx = self._recall(message_id)
+        if self._acks is None or ctx is None or not ctx.ack or not ctx.episode:
+            # unknown message: restart happened, episode ended, or too old
+            self._answer_callback(query_id, "ปุ่มนี้หมดอายุแล้ว")
+            return
+        episode = ctx.episode
+
+        user = query.get("from") or {}
+        user_id = str(user.get("id", ""))
+        name = " ".join(p for p in (user.get("first_name"), user.get("last_name")) if p)
+        name = name or str(user.get("username") or user_id)
+        if user.get("username"):
+            name += f" (@{user['username']})"
+
+        position = self._acks.cfg.staff.get(user_id)
+        if position is None:
+            print(f"Ack from unregistered user: {name} id={user_id} (add to TELEGRAM_STAFF)")
+            position = "ไม่ระบุตำแหน่ง"
+
+        is_new = self._acks.add(Ack(
+            episode=episode, user_id=user_id, name=name, position=position,
+            ts=datetime.now(), device=ctx.device, reading=ctx.reading, title=ctx.title,
+        ))
+        self._answer_callback(
+            query_id, "บันทึกการรับทราบแล้ว" if is_new else "คุณรับทราบเหตุการณ์นี้แล้ว"
+        )
+
+        if is_new:
+            print(f"Acknowledged: {ctx.device.name} | {ctx.title} | {name} | {position}")
+            self._api("editMessageText", {
+                "chat_id": self._chat_id,
+                "message_id": message_id,
+                "text": (ctx.text + self._ack_block(episode))[:MAX_MESSAGE_LENGTH],
+                "parse_mode": "HTML",
+                "disable_web_page_preview": True,
+                "reply_markup": main_keyboard(self._guides.urls, True, ctx.guides),
+            })
+
+        # Outside the `is_new` block: a repeat press retries a pin that failed earlier.
+        if self._acks.cfg.pin:
+            self._pin_episode(episode, message_id)
+
+    def _answer_callback(self, query_id: str, text: str | None = None) -> None:
+        payload = {"callback_query_id": query_id}
+        if text:
+            payload["text"] = text
+        self._api("answerCallbackQuery", payload)
 
     def _set_keyboard(self, message_id: int | None, keyboard: dict) -> None:
         """Swap the buttons under an alert (open or close the power-outage options)."""

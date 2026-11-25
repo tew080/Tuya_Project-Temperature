@@ -3,9 +3,12 @@ from __future__ import annotations
 
 import time
 from collections import deque
-from typing import Protocol, Sequence
+from typing import TYPE_CHECKING, Protocol, Sequence
 
 from .models import Device, Reading
+
+if TYPE_CHECKING:
+    from .ack_store import AckStore
 
 RETRY_MAX_AGE = 30 * 60   # seconds: a missed message older than this is dropped
 RETRY_MAX_QUEUE = 20      # missed messages kept per channel
@@ -41,9 +44,10 @@ class MultiNotifier:
     alerts.py retries the event itself on the next cycle.
     """
 
-    def __init__(self, notifiers: Sequence[Notifier]) -> None:
+    def __init__(self, notifiers: Sequence[Notifier], ack_store: "AckStore | None" = None) -> None:
         if not notifiers:
             raise ValueError("At least one notification channel is required")
+        self._acks = ack_store  # when set, acknowledged episodes stay quiet (ACK_SUPPRESS_REPEAT)
         self._notifiers = tuple(notifiers)
         self._pending: list[deque] = [deque(maxlen=RETRY_MAX_QUEUE) for _ in self._notifiers]
         self._next_retry = [0.0] * len(self._notifiers)
@@ -60,6 +64,9 @@ class MultiNotifier:
         episode: str | None = None,
         phase: str = "single",
     ) -> bool:
+        if phase == "ongoing" and self._acks is not None and self._acks.suppressed(episode):
+            print(f"Repeat suppressed (acknowledged): {device.name} | {title}")
+            return True  # counts as delivered: alerts.py restarts its repeat timer
         kwargs = dict(
             device=device, title=title, color=color, reading=reading, detail=detail,
             online=online, precautions=precautions, episode=episode, phase=phase,
