@@ -10,7 +10,7 @@ import sqlite3
 import sys
 from pathlib import Path
 
-DB = Path(__file__).resolve().parent / "data" / "spool.db"
+DB = Path(__file__).resolve().parent.parent / "data" / "spool.db"
 COLUMNS = {
     "readings": ["ts", "location", "device_id", "temperature", "humidity", "status"],
     "events": ["ts", "location", "device_id", "event", "temperature", "humidity", "detail"],
