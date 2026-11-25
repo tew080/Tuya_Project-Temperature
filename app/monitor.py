@@ -104,6 +104,7 @@ def run(settings: Settings) -> None:
                 f"{f'{ack.resume_after}s' if ack.suppress_repeat else 'off'} | "
                 f"pin: {'on' if ack.pin else 'off'} | staff registered: {len(ack.staff)}"
             )
+        print(f"Step checklist buttons: {'on' if ack.steps else 'off'}")
         print(f"Configured devices: {len(settings.devices)}")
         timing = settings.timing
         schedule = (
@@ -197,6 +198,8 @@ def run(settings: Settings) -> None:
 
                 for done in ack_store.drain():  # acknowledgements -> Events sheet
                     logger.log_event(done.device, done.reading, "ACKNOWLEDGED", done.detail)
+                for step in ack_store.drain_steps():  # ticked guide steps -> Events sheet (sheet "Action")
+                    logger.log_event(step.device, step.reading, "STEP_DONE", step.detail)
                 send_connectivity(connectivity, logger)
                 logger.flush()
                 notifier.retry_pending()
@@ -223,6 +226,8 @@ def run(settings: Settings) -> None:
         try:
             for done in ack_store.drain():
                 logger.log_event(done.device, done.reading, "ACKNOWLEDGED", done.detail)
+            for step in ack_store.drain_steps():
+                logger.log_event(step.device, step.reading, "STEP_DONE", step.detail)
             logger.flush()
         except Exception as error:
             print("Final flush error (records stay in the local spool):", error)

@@ -9,8 +9,13 @@ Alerts for outages and temperature problems carry an inline keyboard:
         [⬅ กลับ]
   [🧊 ข้อควรปฏิบัติกรณีตู้เย็นเก็บวัคซีนเสีย] -> opens guide page
 
+  [📝 บันทึกการดำเนินการ]                  -> (STEP_ENABLED=1) swaps the keyboard to the list of guides;
+        picking one posts a checklist message (reply to the alert) with one
+        "ดำเนินการแล้ว" button per step. A press shows who did it and logs a STEP_DONE
+        event (Google Sheet "Action").
+
 Guide buttons are URL buttons (Telegram opens them in its in-app browser).
-The power-outage submenu and the acknowledgement use callback buttons.
+The power-outage submenu, the checklist and the acknowledgement use callback buttons.
 After an acknowledgement the names are listed under the message and, with ACK_PIN=1,
 the episode's first message is pinned until the episode ends.
 The Google Sheet link (SHEET_URL) is a clickable text line inside the message.
@@ -31,8 +36,8 @@ from pathlib import Path
 
 import requests
 
-from .ack_store import Ack, AckStore
-from .guide_pages import GUIDE_PAGES, GuidePages
+from .ack_store import Ack, AckStore, StepDone
+from .guide_pages import GUIDE_PAGES, GUIDE_STEPS, GuidePages
 from .line_notifier import BRAND_HEADER, FOOTER_TEXT
 from .models import Device, Reading
 
@@ -51,6 +56,10 @@ CACHE_MAX_AGE = 72 * 3600       # seconds; same limit as the saved alarm state (
 CB_POWER = "g:power"
 CB_BACK = "g:back"
 CB_ACK = "ack"                  # constant: the episode is looked up from the message id
+CB_STEPS = "s:menu"             # open the list of guides to tick off
+CB_STEP_OPEN = "s:t:"           # + guide key        -> post the checklist of that guide
+CB_STEP_DONE = "s:d:"           # + guide key + ":" + step number -> mark the step done
+STEPS_BUTTON = "📝 บันทึกการดำเนินการ"
 ACK_BUTTON = "✅ รับทราบเหตุการณ์"
 MAX_TRACKED_MESSAGES = 200      # messages whose buttons stay usable
 
@@ -80,6 +89,17 @@ class _MsgCtx:
     text: str          # message body without the acknowledgement list
     guides: bool       # message carries the guide buttons
     ack: bool          # message carries the acknowledgement button
+    steps: bool = False  # message carries the "บันทึกการดำเนินการ" button
+
+
+@dataclass(frozen=True)
+class _StepCtx:
+    """A checklist message: which episode and which guide it belongs to."""
+    episode: str
+    key: str
+    device: Device
+    reading: Reading | None
+    title: str
 
 
 def guide_needed(episode: str | None, phase: str) -> bool:
@@ -102,15 +122,38 @@ def _keyboard(*rows: list[dict | None]) -> dict:
     return {"inline_keyboard": [row for row in kept if row]}
 
 
-def main_keyboard(urls: dict[str, str], ack: bool = False, guides: bool = True) -> dict:
+def main_keyboard(
+    urls: dict[str, str], ack: bool = False, guides: bool = True, steps: bool = False
+) -> dict:
     rows: list[list[dict | None]] = [[_ack_button(ack)]]
     if guides:
         rows += [
             [_url_button("📋 ข้อควรปฏิบัติเบื้องต้น", urls, "basic")],
             [{"text": "⚡ ข้อควรปฏิบัติกรณีไฟฟ้าดับ", "callback_data": CB_POWER}],
             [_url_button("🧊 ข้อควรปฏิบัติกรณีตู้เย็นเก็บวัคซีนเสีย", urls, "fridge")],
+            [{"text": STEPS_BUTTON, "callback_data": CB_STEPS} if steps else None],
         ]
     return _keyboard(*rows)
+
+
+def steps_menu_keyboard() -> dict:
+    """Pick the guide whose steps are to be ticked off."""
+    rows = [
+        [{"text": GUIDE_PAGES[key]["title"], "callback_data": CB_STEP_OPEN + key}]
+        for key in GUIDE_STEPS
+    ]
+    rows.append([{"text": "⬅ กลับ", "callback_data": CB_BACK}])
+    return {"inline_keyboard": rows}
+
+
+def checklist_keyboard(key: str, done: set[int] | dict[int, object]) -> dict:
+    """One button per step; a ticked step shows ✅ (pressing it again changes nothing)."""
+    rows = []
+    for number in range(1, len(GUIDE_STEPS[key]) + 1):
+        label = (f"✅ ข้อ {number} — บันทึกแล้ว" if number in done
+                 else f"☐ ข้อ {number} — ดำเนินการแล้ว")
+        rows.append([{"text": label, "callback_data": f"{CB_STEP_DONE}{key}:{number}"}])
+    return {"inline_keyboard": rows}
 
 
 def power_keyboard(urls: dict[str, str], ack: bool = False) -> dict:
@@ -290,6 +333,7 @@ class TelegramNotifier:
         self._sheet_all = sheet_all      # True: also on reports / recovery messages
         self._ctx: OrderedDict[int, _MsgCtx] = OrderedDict()   # message_id -> context
         self._ctx_lock = threading.Lock()
+        self._step_ctx: OrderedDict[int, _StepCtx] = OrderedDict()   # checklist message_id -> context
 
     # ── lifecycle ─────────────────────────────────────────────────────────
 
@@ -376,6 +420,7 @@ class TelegramNotifier:
         """
         ack_on = self._acks is not None and self._acks.wants_button(episode, phase)
         guides_on = guide_needed(episode, phase)
+        steps_on = guides_on and self._acks is not None and self._acks.cfg.steps
         link = self._sheet_url if (guides_on or ack_on or self._sheet_all) else None
         text = build_message(device, title, color, reading, detail, online, link)
 
@@ -391,7 +436,7 @@ class TelegramNotifier:
         if guides_on or ack_on:
             if guides_on:
                 self._refresh_guides()
-            payload["reply_markup"] = main_keyboard(self._guides.urls, ack_on, guides_on)
+            payload["reply_markup"] = main_keyboard(self._guides.urls, ack_on, guides_on, steps_on)
 
         anchor = None
         if episode and phase in ("ongoing", "end"):
@@ -404,13 +449,14 @@ class TelegramNotifier:
         if accepted and message_id is not None and (guides_on or ack_on):
             self._remember(
                 message_id,
-                _MsgCtx(episode, device, reading, title, text, guides_on, ack_on),
+                _MsgCtx(episode, device, reading, title, text, guides_on, ack_on, steps_on),
             )
         if accepted and episode:
             if phase == "start" and message_id is not None:
                 self._cache.set_anchor(episode, message_id)
             elif phase == "end":
                 self._cache.drop_anchor(episode)
+                self._close_checklists(episode)
                 self._forget_episode(episode)
                 pinned = self._cache.release_pin(episode)   # always forget: the next alarm may pin again
                 if self._acks is not None:
@@ -564,6 +610,12 @@ class TelegramNotifier:
         if data == CB_ACK:
             self._handle_ack(query, query_id, message_id)
             return
+        if data.startswith(CB_STEP_DONE):
+            self._handle_step_done(query, query_id, message_id, data)
+            return
+        if data.startswith(CB_STEP_OPEN):
+            self._handle_step_open(query_id, message_id, data)
+            return
 
         # Stop the loading spinner first, so the button responds immediately.
         self._answer_callback(query_id)
@@ -572,7 +624,11 @@ class TelegramNotifier:
         if data == CB_POWER:
             self._set_keyboard(message_id, power_keyboard(self._guides.urls, ack))
         elif data == CB_BACK:
-            self._set_keyboard(message_id, main_keyboard(self._guides.urls, ack))
+            self._set_keyboard(
+                message_id, main_keyboard(self._guides.urls, ack, True, bool(ctx and ctx.steps))
+            )
+        elif data == CB_STEPS and ctx and ctx.steps:
+            self._set_keyboard(message_id, steps_menu_keyboard())
 
     def _handle_ack(self, query: dict, query_id: str, message_id: int | None) -> None:
         ctx = self._recall(message_id)
@@ -582,17 +638,7 @@ class TelegramNotifier:
             return
         episode = ctx.episode
 
-        user = query.get("from") or {}
-        user_id = str(user.get("id", ""))
-        name = " ".join(p for p in (user.get("first_name"), user.get("last_name")) if p)
-        name = name or str(user.get("username") or user_id)
-        if user.get("username"):
-            name += f" (@{user['username']})"
-
-        position = self._acks.cfg.staff.get(user_id)
-        if position is None:
-            print(f"Ack from unregistered user: {name} id={user_id} (add to TELEGRAM_STAFF)")
-            position = "ไม่ระบุตำแหน่ง"
+        user_id, name, position = self._who(query)
 
         is_new = self._acks.add(Ack(
             episode=episode, user_id=user_id, name=name, position=position,
@@ -610,12 +656,157 @@ class TelegramNotifier:
                 "text": (ctx.text + self._ack_block(episode))[:MAX_MESSAGE_LENGTH],
                 "parse_mode": "HTML",
                 "disable_web_page_preview": True,
-                "reply_markup": main_keyboard(self._guides.urls, True, ctx.guides),
+                "reply_markup": main_keyboard(self._guides.urls, True, ctx.guides, ctx.steps),
             })
 
         # Outside the `is_new` block: a repeat press retries a pin that failed earlier.
         if self._acks.cfg.pin:
             self._pin_episode(episode, message_id)
+
+    def _who(self, query: dict) -> tuple[str, str, str]:
+        """(user id, display name, position) of the person who pressed a button."""
+        user = query.get("from") or {}
+        user_id = str(user.get("id", ""))
+        name = " ".join(p for p in (user.get("first_name"), user.get("last_name")) if p)
+        name = name or str(user.get("username") or user_id)
+        if user.get("username"):
+            name += f" (@{user['username']})"
+
+        position = self._acks.cfg.staff.get(user_id) if self._acks else None
+        if position is None:
+            print(f"Button press from unregistered user: {name} id={user_id} (add to TELEGRAM_STAFF)")
+            position = "ไม่ระบุตำแหน่ง"
+        return user_id, name, position
+
+    # ── checklist ("ดำเนินการแล้ว" per guide step) ─────────────────────────
+
+    def _checklist_text(self, sctx: _StepCtx) -> str:
+        steps = GUIDE_STEPS[sctx.key]
+        done = self._acks.steps(sctx.episode, sctx.key) if self._acks else {}
+        lines = [
+            f"📝 <b>{_esc(GUIDE_PAGES[sctx.key]['title'])}</b>",
+            f"📍 {_esc(sctx.device.name)} · {_esc(sctx.title)}",
+            SEPARATOR,
+        ]
+        for number, text in enumerate(steps, 1):
+            who = done.get(number)
+            if who is None:
+                lines.append(f"{number}. ☐ {_esc(text)}")
+            else:
+                lines.append(
+                    f"{number}. ✅ {_esc(text)}\n"
+                    f"     <i>{_esc(who.name)} — {_esc(who.position)} ({who.ts:%H:%M})</i>"
+                )
+        lines.append(SEPARATOR)
+        lines.append(
+            "✅ <b>ดำเนินการครบทุกข้อแล้ว</b>" if len(done) == len(steps)
+            else "<i>กดปุ่มด้านล่างเมื่อดำเนินการข้อนั้นแล้ว</i>"
+        )
+        url = self._guides.urls.get(sctx.key)
+        if url:
+            lines.append(f'📋 <a href="{escape(url, quote=True)}">เปิดหน้าข้อควรปฏิบัติ</a>')
+        return "\n".join(lines)[:MAX_MESSAGE_LENGTH]
+
+    def _handle_step_open(self, query_id: str, message_id: int | None, data: str) -> None:
+        """Post the checklist of one guide (once per episode and guide)."""
+        key = data[len(CB_STEP_OPEN):]
+        ctx = self._recall(message_id)
+        if self._acks is None or ctx is None or not ctx.steps or not ctx.episode or key not in GUIDE_STEPS:
+            self._answer_callback(query_id, "ปุ่มนี้หมดอายุแล้ว")
+            return
+
+        self._set_keyboard(  # close the guide list either way
+            message_id, main_keyboard(self._guides.urls, ctx.ack, True, True)
+        )
+        with self._ctx_lock:
+            exists = any(
+                s.episode == ctx.episode and s.key == key for s in self._step_ctx.values()
+            )
+        if exists:
+            self._answer_callback(query_id, "มีรายการนี้อยู่แล้ว ดูข้อความตอบกลับใต้ข้อความแจ้งเตือน")
+            return
+        self._answer_callback(query_id)
+
+        sctx = _StepCtx(ctx.episode, key, ctx.device, ctx.reading, ctx.title)
+        payload: dict = {
+            "chat_id": self._chat_id,
+            "text": self._checklist_text(sctx),
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+            "reply_markup": checklist_keyboard(key, {}),
+            "reply_to_message_id": self._cache.anchor(ctx.episode) or message_id,
+            "allow_sending_without_reply": True,
+        }
+        if self._thread_id is not None:
+            payload["message_thread_id"] = self._thread_id
+        body = self._api("sendMessage", payload)
+        new_id = ((body or {}).get("result") or {}).get("message_id")
+        if isinstance(new_id, int):
+            with self._ctx_lock:
+                self._step_ctx[new_id] = sctx
+                while len(self._step_ctx) > MAX_TRACKED_MESSAGES:
+                    self._step_ctx.popitem(last=False)
+
+    def _handle_step_done(
+        self, query: dict, query_id: str, message_id: int | None, data: str
+    ) -> None:
+        key, _, raw = data[len(CB_STEP_DONE):].rpartition(":")
+        with self._ctx_lock:
+            sctx = self._step_ctx.get(message_id) if message_id is not None else None
+        steps = GUIDE_STEPS.get(key, [])
+        if (
+            self._acks is None or sctx is None or sctx.key != key
+            or not raw.isdigit() or not 1 <= int(raw) <= len(steps)
+        ):
+            self._answer_callback(query_id, "ปุ่มนี้หมดอายุแล้ว")   # restart, episode ended, or too old
+            return
+        number = int(raw)
+
+        user_id, name, position = self._who(query)
+        is_new = self._acks.step_done(StepDone(
+            episode=sctx.episode, topic=key, topic_title=GUIDE_PAGES[key]["title"],
+            number=number, text=steps[number - 1], user_id=user_id, name=name,
+            position=position, ts=datetime.now(), device=sctx.device,
+            reading=sctx.reading, title=sctx.title,
+        ))
+        done = self._acks.steps(sctx.episode, key)
+        if not is_new:
+            who = done.get(number)
+            self._answer_callback(
+                query_id, f"ข้อ {number} ดำเนินการแล้วโดย {who.name}" if who else "บันทึกแล้ว"
+            )
+            return
+
+        self._answer_callback(query_id, f"บันทึกข้อ {number} แล้ว")
+        print(f"Step done: {sctx.device.name} | {key} #{number} | {name} | {position}")
+        self._api("editMessageText", {
+            "chat_id": self._chat_id,
+            "message_id": message_id,
+            "text": self._checklist_text(sctx),
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+            "reply_markup": checklist_keyboard(key, done),
+        })
+
+    def _close_checklists(self, episode: str) -> None:
+        """Episode ended (main loop): remove the buttons of its checklist messages."""
+        with self._ctx_lock:
+            ids = [m for m, s in self._step_ctx.items() if s.episode == episode]
+            for message_id in ids:
+                del self._step_ctx[message_id]
+        for message_id in ids:
+            try:
+                self._session.post(
+                    f"{TELEGRAM_API}/bot{self._token}/editMessageReplyMarkup",
+                    json={
+                        "chat_id": self._chat_id,
+                        "message_id": message_id,
+                        "reply_markup": {"inline_keyboard": []},
+                    },
+                    timeout=REQUEST_TIMEOUT,
+                )
+            except requests.RequestException as error:
+                print("Close checklist error:", self._redact(error))
 
     def _answer_callback(self, query_id: str, text: str | None = None) -> None:
         payload = {"callback_query_id": query_id}

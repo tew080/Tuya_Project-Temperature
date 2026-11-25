@@ -54,6 +54,7 @@ class AckConfig:
     resume_after: int = 30 * 60       # ACK_RESUME_AFTER: seconds of silence, then alert again
     pin: bool = False                 # ACK_PIN: pin the event after the first acknowledgement
     unpin_on_end: bool = True         # ACK_UNPIN_ON_END: unpin when the event ends
+    steps: bool = True                # STEP_ENABLED: "ดำเนินการแล้ว" checklist buttons per guide step
     staff: dict[str, str] = field(default_factory=dict)   # Telegram user id -> position
 
 
@@ -370,6 +371,7 @@ def _load_ack() -> AckConfig:
         resume_after=_positive("ACK_RESUME_AFTER", base.resume_after),
         pin=_flag("ACK_PIN", base.pin),
         unpin_on_end=_flag("ACK_UNPIN_ON_END", base.unpin_on_end),
+        steps=_flag("STEP_ENABLED", base.steps),
         staff=_load_staff(),
     )
 
