@@ -51,6 +51,21 @@ def _precaution_items(enabled: bool) -> list[dict]:
     ]
 
 
+def _sheet_link(url: str | None) -> list[dict]:
+    """Clickable text line to the Google Sheet; empty when SHEET_URL is not set."""
+    if not url:
+        return []
+    return [{
+        "type": "text",
+        "text": "📊 เปิดชีตบันทึกข้อมูล",
+        "size": "sm",
+        "color": "#0964e8",
+        "decoration": "underline",
+        "margin": "md",
+        "action": {"type": "uri", "label": "เปิดชีต", "uri": url},
+    }]
+
+
 def build_flex_message(
     device: Device,
     title: str,
@@ -59,6 +74,7 @@ def build_flex_message(
     detail: str,
     online: bool = True,
     precautions: bool = True,
+    sheet_url: str | None = None,
 ) -> dict:
     """reading is None for an offline device: values are shown as '--'."""
     temperature_text = f"{reading.temperature:.1f} °C" if reading else "-- °C"
@@ -179,6 +195,7 @@ def build_flex_message(
                         "color": "#98A2B3",
                         "margin": "md",
                     },
+                    *_sheet_link(sheet_url),
                     *_precaution_items(precautions),
                 ],
             },
@@ -280,8 +297,13 @@ def build_connectivity_flex(rows: Sequence[tuple[str, str, bool]]) -> dict:
 
 
 class LineNotifier:
-    def __init__(self, token: str, group_id: str) -> None:
+    def __init__(
+        self, token: str, group_id: str,
+        sheet_url: str | None = None, sheet_all: bool = False,
+    ) -> None:
         self._group_id = group_id
+        self._sheet_url = sheet_url
+        self._sheet_all = sheet_all
         self._failing = False  # True while pushes are failing (for the recovery notice)
         self._session = requests.Session()
         self._session.headers.update({
@@ -305,8 +327,10 @@ class LineNotifier:
 
         episode/phase are accepted only to match the shared notifier interface.
         """
+        # precautions=True marks real alerts; recovery/status only get the link with SHEET_LINK_ALL=1
+        link = self._sheet_url if (precautions or self._sheet_all) else None
         return self._push(
-            build_flex_message(device, title, color, reading, detail, online, precautions),
+            build_flex_message(device, title, color, reading, detail, online, precautions, link),
             f"{device.name} | {title}",
         )
 

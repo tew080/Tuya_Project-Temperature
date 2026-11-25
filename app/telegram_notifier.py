@@ -13,6 +13,7 @@ Guide buttons are URL buttons (Telegram opens them in its in-app browser).
 The power-outage submenu and the acknowledgement use callback buttons.
 After an acknowledgement the names are listed under the message and, with ACK_PIN=1,
 the episode's first message is pinned until the episode ends.
+The Google Sheet link (SHEET_URL) is a clickable text line inside the message.
 """
 from __future__ import annotations
 
@@ -127,6 +128,7 @@ def build_message(
     reading: Reading | None,
     detail: str,
     online: bool = True,
+    sheet_url: str | None = None,
 ) -> str:
     """HTML text with the same fields and order as the LINE Flex Message.
     Precautions are not part of the body; they are behind the guide buttons."""
@@ -142,7 +144,7 @@ def build_message(
         SEPARATOR,
         f"<b>{_esc(BRAND_HEADER)}</b>",
         f"📍 <b>Location: {_esc(device.name)}</b>",
-        f"Device ID: <code>{_esc(device.id)}</code>",
+        #f"Device ID: <code>{_esc(device.id)}</code>",
         "",
         f"🌡 <b>{_esc(temperature_text)}</b>",
         f"Humidity: <b>{_esc(humidity_text)}</b>",
@@ -150,7 +152,10 @@ def build_message(
         SEPARATOR,
         _esc(detail),
         f"<i>{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}</i>",
+        *([f'📊 <a href="{escape(sheet_url, quote=True)}">เปิดชีตบันทึกข้อมูล</a>']
+          if sheet_url else []),
         SEPARATOR,
+        "",
         f"<i>{_esc(FOOTER_TEXT)}</i>",
     ]
     return "\n".join(lines)[:MAX_MESSAGE_LENGTH]
@@ -163,6 +168,8 @@ class TelegramNotifier:
         chat_id: str,
         thread_id: int | None = None,
         acks: AckStore | None = None,
+        sheet_url: str | None = None,
+        sheet_all: bool = False,
     ) -> None:
         self._token = token
         self._chat_id = chat_id
@@ -179,6 +186,8 @@ class TelegramNotifier:
         self._last_guide_try = float("-inf")
         # acknowledgements (shared between the main loop and the listener thread)
         self._acks = acks
+        self._sheet_url = sheet_url      # clickable link to the Google Sheet (optional)
+        self._sheet_all = sheet_all      # True: also on reports / recovery messages
         self._ctx: OrderedDict[int, _MsgCtx] = OrderedDict()   # message_id -> context
         self._ctx_lock = threading.Lock()
         self._pinned: dict[str, int] = {}         # episode -> pinned message_id
@@ -266,9 +275,10 @@ class TelegramNotifier:
         phase "start" remembers the message for `episode`; "ongoing" and "end"
         reply to it, and "end" forgets it (and unpins it).
         """
-        text = build_message(device, title, color, reading, detail, online)
         ack_on = self._acks is not None and self._acks.wants_button(episode, phase)
         guides_on = guide_needed(episode, phase)
+        link = self._sheet_url if (guides_on or ack_on or self._sheet_all) else None
+        text = build_message(device, title, color, reading, detail, online, link)
 
         payload: dict = {
             "chat_id": self._chat_id,

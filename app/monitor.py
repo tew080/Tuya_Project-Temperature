@@ -55,13 +55,17 @@ def run(settings: Settings) -> None:
     ack_store = AckStore(settings.ack)
     channels = []
     if settings.line_token and settings.line_group_id:
-        channels.append(LineNotifier(settings.line_token, settings.line_group_id))
+        channels.append(LineNotifier(
+            settings.line_token, settings.line_group_id,
+            settings.sheet_url, settings.sheet_link_all,
+        ))
 
     telegram: TelegramNotifier | None = None
     if settings.telegram_token and settings.telegram_chat_id:
         telegram = TelegramNotifier(
             settings.telegram_token, settings.telegram_chat_id,
             settings.telegram_thread_id, ack_store,
+            settings.sheet_url, settings.sheet_link_all,
         )
         channels.append(telegram)
 
@@ -91,6 +95,8 @@ def run(settings: Settings) -> None:
             print("Telegram destination: Chat " + str(settings.telegram_chat_id))
         if settings.heartbeat_url:
             print("Heartbeat: enabled")
+        if settings.sheet_url:
+            print(f"Sheet link: on ({'all messages' if settings.sheet_link_all else 'alerts only'})")
         ack = settings.ack
         if ack.enabled:
             print(

@@ -74,6 +74,8 @@ class Settings:
     heartbeat_url: str | None = None    # external dead-man's-switch ping URL (optional)
     heartbeat_interval: int = 300
     ack: AckConfig = field(default_factory=AckConfig)
+    sheet_url: str | None = None        # SHEET_URL: clickable link to the Google Sheet
+    sheet_link_all: bool = False        # SHEET_LINK_ALL: link on every message, not only alerts
 
 
 def _load_device_thresholds(number: int, base: Thresholds) -> Thresholds | None:
@@ -334,6 +336,13 @@ def _load_heartbeat_url() -> str | None:
     return url
 
 
+def _load_sheet_url() -> str | None:
+    url = _env("SHEET_URL")
+    if url is not None and not url.lower().startswith("https://"):
+        raise ValueError("SHEET_URL must start with https:// (LINE only accepts https links)")
+    return url
+
+
 def _load_staff() -> dict[str, str]:
     """TELEGRAM_STAFF="123456789=พยาบาลวิชาชีพ;987654321=เภสัชกร" (user id -> position)."""
     raw = _env("TELEGRAM_STAFF")
@@ -406,4 +415,6 @@ def load_settings() -> Settings:
         heartbeat_url=_load_heartbeat_url(),
         heartbeat_interval=_positive("HEARTBEAT_INTERVAL", Settings.heartbeat_interval),
         ack=_load_ack(),
+        sheet_url=_load_sheet_url(),
+        sheet_link_all=_flag("SHEET_LINK_ALL", Settings.sheet_link_all),
     )
