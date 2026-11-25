@@ -2,12 +2,16 @@
  * Tuya T307 Monitor — pharmacy storage temperature logger
  * Sheets: Readings_YYYY-MM-DD (raw, current month) | YYYY-MM (raw archive of an old month)
  *         | Report (today's alerts) | Summary (day / week / month in one sheet)
+ *         | Ack (who pressed "รับทราบเหตุการณ์" in Telegram, current month)
+ *         | Ack_YYYY-MM (Ack archive of an old month)
+ *         | Index (table of contents with links; tabs are also coloured and ordered automatically)
  * Status vocabulary (same as the Python system):
  *   Readings : OK | TEMP LOW | TEMP HIGH | HUMIDITY HIGH | OFFLINE   (combined with ", ")
  *   Report   : TEMP LOW | TEMP HIGH | HUMIDITY HIGH | OFFLINE |
  *              TEMP RECOVERED | HUMIDITY RECOVERED | ONLINE
- * Report is derived from Readings only (Readings log every state change). "Events" batches are
- * acknowledged but ignored: they duplicate Readings and arrive out of order after an outage.
+ * Report is derived from Readings only (Readings log every state change).
+ * Events batches: only "ACKNOWLEDGED" rows are used (Ack sheet + Report column F);
+ * other events duplicate Readings and are ignored.
  * Limits/intervals shown in the explanation blocks are sent by the Python system in "setup".
  *
  * Summary (rolling, current month; weeks = Monday..Sunday, clipped to the month)
@@ -22,6 +26,9 @@
  *   Summary month rows      : last KEEP_MONTHS months (including the current one)
  *   Raw data                : Readings_ day sheets stay for the current month; when a month ends they are merged
  *                             into one sheet named "YYYY-MM", which is deleted after KEEP_MONTHS months
+ *   Ack                     : the sheet "Ack" holds the current month only; when a month ends its rows move
+ *                             to the sheet "Ack_YYYY-MM", which is deleted after KEEP_MONTHS months
+ *                             (the old sheet name "Acknowledgements" is renamed to "Ack" automatically)
  *
  * Summaries are refreshed by an hourly trigger (run installTriggers once) and, in addition, about
  * one minute after the first data of a new day arrives (so the new day shows up right after 00:00)
@@ -34,7 +41,7 @@ const SUMMARY_SHEET = "Summary";
 const LEGACY_SUMMARY_SHEETS = ["Daily_Summary", "Weekly_Summary", "Monthly_Summary"]; // replaced by Summary
 
 // How many months to keep (current month included). Applies to the monthly summary rows and to the
-// raw "YYYY-MM" archive sheets. 0 = never delete anything.
+// raw "YYYY-MM" archive sheets and the "Ack_YYYY-MM" archive sheets. 0 = never delete anything.
 const KEEP_MONTHS = 12;
 
 // Sheets number formats (lowercase mm is OK here)
@@ -77,8 +84,19 @@ const KNOWN_READING = ["OK", "TEMP LOW", "TEMP HIGH", "HUMIDITY HIGH", "OFFLINE"
 const READINGS_HEADER = ["วัน-เวลา", "ชื่ออุปกรณ์", "รหัสอุปกรณ์", "อุณหภูมิ (°C)", "ความชื้น (%)", "สถานะ"];
 const READINGS_FORMATS = [TS_FORMAT, "@", "@", "0.0", "0.0", "@"];
 
-const REPORT_HEADER = ["วัน-เวลา", "ชื่ออุปกรณ์", "อุณหภูมิ (°C)", "ความชื้น (%)", "สถานะ"];
-const REPORT_FORMATS = [TS_FORMAT, "@", "0.0", "0.0", "@"];
+const REPORT_HEADER = ["วัน-เวลา", "ชื่ออุปกรณ์", "อุณหภูมิ (°C)", "ความชื้น (%)", "สถานะ", "ผู้รับทราบ (ชื่อ – ตำแหน่ง)"];
+const REPORT_FORMATS = [TS_FORMAT, "@", "0.0", "0.0", "@", "@"];
+const REPORT_ACK_COL = 6;      // column of the acknowledgement list in Report
+const ACK_FONT = "#137333";
+
+// Acknowledgements: current month in "Ack", finished months in "Ack_YYYY-MM"
+const ACK_SHEET = "Ack";
+const LEGACY_ACK_SHEET = "Acknowledgements";          // old name: renamed to ACK_SHEET automatically
+const ACK_ARCHIVE_PREFIX = ACK_SHEET + "_";
+const ACK_ARCHIVE_RE = /^Ack_(\d{4}-\d{2})$/;
+const ACK_HEADER = ["วัน-เวลาที่รับทราบ", "ชื่ออุปกรณ์", "รหัสอุปกรณ์", "เหตุการณ์",
+                    "ผู้รับทราบ", "ตำแหน่ง", "อุณหภูมิ (°C)", "ความชื้น (%)"];
+const ACK_FORMATS = [TS_FORMAT, "@", "@", "@", "@", "@", "0.0", "0.0"];
 
 // One Summary sheet: day / week / month rows share the same columns.
 const T_DAY = "รายวัน";
@@ -196,6 +214,7 @@ function reportNotes_() {
     "• แสดงเฉพาะของวันนี้ ล้างอัตโนมัติเมื่อขึ้นวันใหม่ (เมื่อมีข้อมูลเข้า หรือเมื่อตัวตั้งเวลารายชั่วโมงทำงาน)",
     "• ย้อนหลังดูที่ชีต Readings_ ของแต่ละวัน (เดือนเก่าดูที่ชีต ปี-เดือน)",
     "• OFFLINE / ONLINE ระบบหลักไม่ส่งแจ้งเตือน LINE/Telegram ดูได้ที่ชีตนี้เท่านั้น",
+    "• คอลัมน์ ผู้รับทราบ = ชื่อ – ตำแหน่ง (เวลา) ของคนที่กดปุ่ม รับทราบเหตุการณ์ ใน Telegram ประวัติถาวรอยู่ที่ชีต " + ACK_SHEET,
     ""
   ].concat(limitsLines_(), [
     "",
@@ -207,6 +226,19 @@ function reportNotes_() {
     "• OFFLINE = ไม่ส่งสัญญาณ (สีส้ม) | ONLINE = กลับมาออนไลน์ (สีเขียว)",
     "• ถ้าอุณหภูมิเปลี่ยนจากต่ำเป็นสูงโดยตรง จะบันทึก TEMP HIGH ทันที ไม่มี RECOVERED คั่น"
   ]);
+}
+
+function ackNotes_() {
+  return [
+    "คำอธิบาย: ประวัติการกดปุ่ม \"รับทราบเหตุการณ์\" ใน Telegram (ระบบหลักต้องตั้ง ACK_ENABLED=1)",
+    "• 1 แถว = การรับทราบ 1 ครั้งของ 1 คน ต่อ 1 เหตุการณ์ (กดซ้ำไม่บันทึกซ้ำ)",
+    "• วัน-เวลา = เวลาที่ระบบหลักบันทึก อาจช้ากว่าเวลากดจริงได้ไม่เกิน 1 รอบการอ่านเซ็นเซอร์",
+    "• ผู้รับทราบ = ชื่อบัญชี Telegram (@username) | ตำแหน่ง = จับคู่จาก TELEGRAM_STAFF ใน .env",
+    "   ถ้ายังไม่ลงทะเบียน จะแสดง ไม่ระบุตำแหน่ง",
+    "• รายชื่อเดียวกันถูกต่อท้ายแถวเหตุการณ์ในชีต Report ของวันนี้ด้วย (คอลัมน์ ผู้รับทราบ)",
+    "• ชีตนี้เก็บเฉพาะเดือนปัจจุบัน เมื่อขึ้นเดือนใหม่ แถวของเดือนเก่าจะถูกย้ายไปชีต " + ACK_ARCHIVE_PREFIX + "ปี-เดือน (เช่น " + ACK_ARCHIVE_PREFIX + "2026-10)",
+    "• ชีต " + ACK_ARCHIVE_PREFIX + "ปี-เดือน เก็บย้อนหลัง " + keepText_() + " เก่ากว่านั้นจะถูกลบอัตโนมัติ"
+  ];
 }
 
 function summaryNotes_() {
@@ -293,7 +325,7 @@ function append_(req) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   let written;
   if (req.sheet === READINGS_PREFIX) written = appendReadings_(ss, req.rows, batchId);
-  else if (req.sheet === "Events") written = 0; // acknowledged only: Readings already carry every state change
+  else if (req.sheet === "Events") written = appendAcks_(ss, req.rows); // only ACKNOWLEDGED rows are used
   else throw new Error("Unknown sheet");
 
   if (cacheKey) cache.put(cacheKey, "1", DEDUP_TTL);
@@ -378,6 +410,7 @@ function appendReadings_(ss, rows, batchId) {
  * Per-device state {temp, hum, off} is rebuilt by replaying today's Report rows, so a row is written
  * only when the state really changes. Rows not dated today are ignored (late backlog from yesterday).
  * The whole table is rewritten newest-first; rows from this update get a highlight background.
+ * Column 6 (acknowledgers) is carried over from the existing rows; new rows start with "".
  */
 function pushReport_(ss, items) {
   clearReportIfNewDay_(ss);
@@ -394,7 +427,7 @@ function pushReport_(ss, items) {
     const name = it[1];
     if (!name || Utilities.formatDate(it[0], tz, J_DATE) !== today) return;
     applyReading_(stateOf_(states, name), it[4], function (text) {
-      fresh.push([it[0], name, it[2], it[3], text]);
+      fresh.push([it[0], name, it[2], it[3], text, ""]);
     });
   });
   if (fresh.length === 0) return 0;
@@ -410,11 +443,21 @@ function pushReport_(ss, items) {
   const body = sheet.getRange(2, 1, vals.length, n);
   body.setNumberFormats(vals.map(function () { return REPORT_FORMATS; }));
   body.setValues(vals);
-  body.setFontColors(vals.map(function (r) { const c = colorOf_(r[4]); return [c, c, c, c, c]; }));
+  body.setFontColors(vals.map(function (r) {
+    const c = colorOf_(r[4]);
+    return [c, c, c, c, c, ACK_FONT];
+  }));
   body.setBackgrounds(all.map(function (x) {
     const bg = x.isNew ? NEW_ROW_BG : "#FFFFFF";
-    return [bg, bg, bg, bg, bg];
+    return [bg, bg, bg, bg, bg, bg];
   }));
+  try {  // cosmetic: names of acknowledgers are listed one per line
+    body.setVerticalAlignment("top");
+    sheet.getRange(2, REPORT_ACK_COL, vals.length, 1).setWrapStrategy(SpreadsheetApp.WrapStrategy.WRAP);
+    sheet.autoResizeRows(2, vals.length);
+  } catch (err) {
+    console.error("Report formatting failed: " + err);
+  }
 
   writeCurrentState_(ss, sheet, states, vals[0][0]);
   return fresh.length;
@@ -560,6 +603,164 @@ function refreshReportBlock_(ss) {
   writeCurrentState_(ss, sheet, replay_(rows), rows.length ? rows[rows.length - 1][0] : null);
 }
 
+// ── Ack ("รับทราบเหตุการณ์" pressed in Telegram) ────────────────────────────
+
+/** Old name "Acknowledgements" -> "Ack" (data and formatting are kept, nothing is copied). */
+function migrateAckSheetName_(ss) {
+  const legacy = ss.getSheetByName(LEGACY_ACK_SHEET);
+  if (legacy && !ss.getSheetByName(ACK_SHEET)) legacy.setName(ACK_SHEET);
+}
+
+/** Events row: [ts, location, device_id, event, temp, hum, detail]; only event "ACKNOWLEDGED" is used.
+ *  detail = "<title> | รับทราบโดย <name> | ตำแหน่ง: <position>". Bad rows are skipped, never thrown:
+ *  a throw would make the client retry the same Events batch forever. */
+function appendAcks_(ss, rows) {
+  const acks = [];
+  rows.forEach(function (row) {
+    if (!Array.isArray(row) || row.length < 7) return;
+    if (str_(row[3]).toUpperCase() !== "ACKNOWLEDGED") return;
+    const ts = new Date(row[0]);
+    if (isNaN(ts.getTime())) { console.error("ack skipped: invalid timestamp"); return; }
+    const p = parseAck_(row[6]);
+    acks.push({
+      ts: ts, device: str_(row[1]), deviceId: str_(row[2]), title: p.title,
+      name: p.name, position: p.position, temp: num_(row[4]), hum: num_(row[5])
+    });
+  });
+  if (acks.length === 0) return 0;
+
+  migrateAckSheetName_(ss);
+  const sheet = ensureSheet_(ss, ackSpec_(), false);
+  const start = lastRow_(sheet) + 1;
+  growTo_(sheet, start + acks.length - 1);
+  const values = acks.map(function (a) {
+    return [a.ts, a.device, a.deviceId, a.title, a.name, a.position, a.temp, a.hum];
+  });
+  const range = sheet.getRange(start, 1, values.length, ACK_HEADER.length);
+  range.setNumberFormats(values.map(function () { return ACK_FORMATS; }));  // "@" first: no formula injection
+  range.setValues(values);
+
+  // The history is stored. A Report failure must NOT fail the batch (the retry would duplicate rows).
+  try {
+    attachAcksToReport_(ss, acks);
+  } catch (err) {
+    console.error("Report ack update failed: " + err);
+  }
+  return acks.length;
+}
+
+function parseAck_(detail) {
+  const s = str_(detail);
+  const m = /^(.*) \| รับทราบโดย (.*) \| ตำแหน่ง: (.*)$/.exec(s);
+  return m ? { title: m[1].trim(), name: m[2].trim(), position: m[3].trim() }
+           : { title: s, name: "", position: "" };
+}
+
+/** Add "name – position (HH:mm)" to the newest matching abnormal Report row of that device. */
+function attachAcksToReport_(ss, acks) {
+  const sheet = ss.getSheetByName(REPORT_SHEET);
+  if (!sheet) return;
+  const lastR = lastRow_(sheet);
+  if (lastR < 2) return;
+  const tz = ss.getSpreadsheetTimeZone();
+  const vals = sheet.getRange(2, 1, lastR - 1, REPORT_HEADER.length).getValues();
+  const idx = REPORT_ACK_COL - 1;
+  let changed = false;
+
+  acks.forEach(function (a) {
+    const want = canon_(a.title);
+    let best = -1;
+    vals.forEach(function (r, i) {
+      if (!(r[0] instanceof Date) || str_(r[1]) !== a.device || r[0].getTime() > a.ts.getTime()) return;
+      const st = canon_(r[4]);
+      if (ABN_TYPES.indexOf(st) < 0) return;                           // only abnormal rows
+      if (ABN_TYPES.indexOf(want) >= 0 && st !== want) return;         // same kind as the acknowledged alarm
+      if (best < 0 || r[0].getTime() >= vals[best][0].getTime()) best = i;
+    });
+    if (best < 0) return;   // e.g. alarm started yesterday: Report was cleared, history is in the Ack sheet
+
+    const line = (a.name || "ไม่ทราบชื่อ") + (a.position ? " – " + a.position : "") +
+                 " (" + Utilities.formatDate(a.ts, tz, "HH:mm") + ")";
+    const cur = str_(vals[best][idx]);
+    if (cur.split("\n").indexOf(line) >= 0) return;
+    vals[best][idx] = cur ? cur + "\n" + line : line;
+    changed = true;
+  });
+  if (!changed) return;
+
+  const col = sheet.getRange(2, REPORT_ACK_COL, vals.length, 1);
+  col.setNumberFormat("@");
+  col.setValues(vals.map(function (r) { return [r[idx]]; }));
+  try {
+    col.setWrapStrategy(SpreadsheetApp.WrapStrategy.WRAP).setFontColor(ACK_FONT).setVerticalAlignment("top");
+    sheet.autoResizeRows(2, vals.length);
+  } catch (err) {
+    console.error("ack formatting failed: " + err);
+  }
+}
+
+/**
+ * Month rollover for Ack: rows of finished months move from "Ack" to "Ack_YYYY-MM"
+ * (created if missing, merged if it already exists, e.g. a late acknowledgement after the month ended).
+ * Rows older than KEEP_MONTHS months are dropped instead of archived.
+ * Order: archive sheets are written first, then "Ack" is rewritten, so nothing is lost if a step fails
+ * (a retry merges the same rows again; duplicates are removed when merging).
+ */
+function archiveAcks_(ss, tz) {
+  const sh = ss.getSheetByName(ACK_SHEET);
+  if (!sh) return;
+  const lastR = lastRow_(sh);
+  if (lastR < 2) return;
+  const n = ACK_HEADER.length;
+  const thisMonth = Utilities.formatDate(new Date(), tz, J_MONTH);
+  const cutoff = KEEP_MONTHS > 0 ? shiftMonth_(thisMonth, -(KEEP_MONTHS - 1)) : "";
+
+  const rows = sh.getRange(2, 1, lastR - 1, n).getValues();
+  const keep = [];
+  const byMonth = {};
+  rows.forEach(function (r) {
+    if (!(r[0] instanceof Date)) { if (r[0] !== "") keep.push(r); return; }   // unknown row: leave it alone
+    const m = Utilities.formatDate(r[0], tz, J_MONTH);
+    if (m >= thisMonth) keep.push(r);
+    else if (cutoff && m < cutoff) return;                                    // expired: dropped
+    else (byMonth[m] = byMonth[m] || []).push(r);
+  });
+  if (keep.length === rows.length) return;                                    // nothing to move
+
+  Object.keys(byMonth).sort().forEach(function (m) { mergeAckArchive_(ss, m, byMonth[m]); });
+
+  // Rewrite "Ack": write the kept rows over the top first, then clear the leftover tail.
+  if (keep.length) sh.getRange(2, 1, keep.length, n).setValues(keep);
+  sh.getRange(2 + keep.length, 1, rows.length - keep.length, n).clearContent();
+}
+
+/** Add rows to the sheet "Ack_YYYY-MM" (existing rows kept, duplicates removed, sorted by time). */
+function mergeAckArchive_(ss, month, newRows) {
+  const n = ACK_HEADER.length;
+  const sh = ensureSheet_(ss, ackArchiveSpec_(month), false);
+  const last = lastRow_(sh);
+  const existing = last >= 2
+    ? sh.getRange(2, 1, last - 1, n).getValues().filter(function (r) { return r[0] !== ""; })
+    : [];
+
+  const time = function (r) { return r[0] instanceof Date ? r[0].getTime() : 0; };
+  const seen = {};
+  const merged = [];
+  existing.concat(newRows).forEach(function (r) {
+    const key = [time(r), r[1], r[2], r[3], r[4]].join("|");
+    if (seen[key]) return;
+    seen[key] = true;
+    merged.push(r);
+  });
+  merged.sort(function (a, b) { return time(a) - time(b); });
+
+  growTo_(sh, merged.length + 1);
+  const range = sh.getRange(2, 1, merged.length, n);
+  range.setNumberFormats(merged.map(function () { return ACK_FORMATS; }));
+  range.setValues(merged);
+  if (lastRow_(sh) - 1 !== merged.length) throw new Error("ack archive row count mismatch");
+}
+
 // ── Summary (rolling: day -> week -> month, in one sheet) ───────────────────
 
 /** Manual: whole month (month = "YYYY-MM"; default = current month). Normally written automatically at month end. */
@@ -655,11 +856,22 @@ function refreshAllSummaries_() {
   maintainRetention_(ss, tz);
 }
 
-/** Merge finished months into "YYYY-MM", delete expired archives, drop out-of-date Summary rows. */
+/** Merge finished months into "YYYY-MM" / "Ack_YYYY-MM", delete expired archives, drop out-of-date Summary rows. */
 function maintainRetention_(ss, tz) {
   archiveOldMonths_(ss, tz);
+  migrateAckSheetName_(ss);
+  try {
+    archiveAcks_(ss, tz);                    // a failure here must not block the other steps
+  } catch (err) {
+    console.error("Ack archive failed (rows kept in " + ACK_SHEET + "): " + err);
+  }
   pruneArchives_(ss, tz);
   upsertSummary_(ss, null, null, []);        // retention applies even when no new data came in
+  try {
+    organizeSheets_(ss);                     // Index sheet, tab colours, tab order (cosmetic)
+  } catch (err) {
+    console.error("organizeSheets failed: " + err);
+  }
 }
 
 /** Manual: rebuild the Summary from every existing Readings_ / YYYY-MM sheet. Run once after updating this script. */
@@ -1040,17 +1252,131 @@ function archiveMonth_(ss, month, dayNames) {
   dayNames.forEach(function (nm) { ss.deleteSheet(ss.getSheetByName(nm)); });
 }
 
-/** Delete "YYYY-MM" archives older than KEEP_MONTHS months (current month counts as the first). */
+/** Delete "YYYY-MM" and "Ack_YYYY-MM" archives older than KEEP_MONTHS months (current month counts as the first). */
 function pruneArchives_(ss, tz) {
   if (KEEP_MONTHS <= 0) return;
   const cutoff = shiftMonth_(Utilities.formatDate(new Date(), tz, J_MONTH), -(KEEP_MONTHS - 1));
   ss.getSheets().forEach(function (sh) {
     const name = sh.getName();
-    if (/^\d{4}-\d{2}$/.test(name) && name < cutoff) ss.deleteSheet(sh);
+    const am = ACK_ARCHIVE_RE.exec(name);
+    if ((/^\d{4}-\d{2}$/.test(name) && name < cutoff) || (am && am[1] < cutoff)) ss.deleteSheet(sh);
   });
 }
 
 // ── Sheet helpers ───────────────────────────────────────────────────────────
+
+// ── Sheet organiser: Index sheet, tab colours, tab order ────────────────────
+
+const INDEX_SHEET = "Index";
+const INDEX_HEADER = ["กลุ่ม", "ชีต (คลิกเพื่อเปิด)", "คำอธิบาย"];
+
+// true = hide the old-month archive sheets ("YYYY-MM" and "Ack_YYYY-MM") to keep the tab bar short.
+// They stay in View > Hidden sheets. Off by default: links in Index may not open a hidden sheet.
+const HIDE_ARCHIVES = false;
+
+const TAB_COLORS = {
+  index: "#202124", summary: "#34A853", report: "#EA4335", ack: "#4285F4",
+  day: "#9AA0A6", archive: "#5F6368", ackArchive: "#8AB4F8"
+};
+
+/** rank = tab order: 0 Index | 1 Summary | 2 Report | 3 Ack | 4 Readings_ days | 5 YYYY-MM | 6 Ack_YYYY-MM | 7 others */
+function classifySheet_(name) {
+  if (name === INDEX_SHEET) return { rank: 0, group: "สารบัญ", desc: "", color: TAB_COLORS.index };
+  if (name === SUMMARY_SHEET) return { rank: 1, group: "หลัก", desc: "สรุปรายวัน / รายสัปดาห์ / รายเดือน", color: TAB_COLORS.summary };
+  if (name === REPORT_SHEET) return { rank: 2, group: "หลัก", desc: "เหตุการณ์ผิดปกติของวันนี้", color: TAB_COLORS.report };
+  if (name === ACK_SHEET) return { rank: 3, group: "หลัก", desc: "ประวัติรับทราบเหตุการณ์ เดือนปัจจุบัน", color: TAB_COLORS.ack };
+  const day = /^Readings_(\d{4}-\d{2}-\d{2})$/.exec(name);
+  if (day) return { rank: 4, group: "ค่าที่อ่านได้รายวัน (เดือนนี้)", desc: "ข้อมูลดิบวันที่ " + day[1], color: TAB_COLORS.day };
+  if (/^\d{4}-\d{2}$/.test(name)) return { rank: 5, group: "ข้อมูลดิบเดือนเก่า", desc: "ข้อมูลดิบทั้งเดือน " + name, color: TAB_COLORS.archive };
+  const ack = ACK_ARCHIVE_RE.exec(name);
+  if (ack) return { rank: 6, group: "รับทราบเดือนเก่า", desc: "ประวัติรับทราบเหตุการณ์ เดือน " + ack[1], color: TAB_COLORS.ackArchive };
+  return { rank: 7, group: "อื่น ๆ", desc: "", color: null };
+}
+
+/**
+ * Tab order: Index, Summary, Report, Ack, Readings_ days (newest first), YYYY-MM (newest first),
+ * Ack_YYYY-MM (newest first), anything else. Also colours the tabs and rewrites the Index sheet.
+ * Only the sheets that are out of place are moved. Purely cosmetic: callers catch errors.
+ */
+function organizeSheets_(ss) {
+  ensureSheet_(ss, indexSpec_(), false);
+  const active = ss.getActiveSheet();
+  const info = ss.getSheets().map(function (sh, i) {
+    const name = sh.getName();
+    return { sh: sh, name: name, i: i, c: classifySheet_(name) };
+  });
+  const sorted = info.slice().sort(function (a, b) {
+    if (a.c.rank !== b.c.rank) return a.c.rank - b.c.rank;
+    if (a.c.rank >= 4 && a.c.rank <= 6) return a.name < b.name ? 1 : (a.name > b.name ? -1 : 0);  // newest first
+    return a.i - b.i;
+  });
+
+  // 1) order
+  const cur = info.map(function (x) { return x.name; });
+  sorted.forEach(function (x, pos) {
+    if (cur[pos] === x.name) return;
+    try {
+      const hidden = x.sh.isSheetHidden();
+      if (hidden) x.sh.showSheet();                 // a hidden sheet cannot be made active
+      ss.setActiveSheet(x.sh);
+      ss.moveActiveSheet(pos + 1);
+      cur.splice(cur.indexOf(x.name), 1);
+      cur.splice(pos, 0, x.name);
+      ss.setActiveSheet(active);
+      if (hidden && x.sh.getSheetId() !== active.getSheetId()) x.sh.hideSheet();
+    } catch (err) {
+      console.error("move " + x.name + " failed: " + err);
+    }
+  });
+
+  // 2) colours (+ optional hiding of old-month archives)
+  info.forEach(function (x) {
+    try {
+      const color = x.c.color;
+      if (color && String(x.sh.getTabColor() || "").toLowerCase() !== color.toLowerCase()) x.sh.setTabColor(color);
+      if (HIDE_ARCHIVES && (x.c.rank === 5 || x.c.rank === 6) &&
+          x.sh.getSheetId() !== active.getSheetId() && !x.sh.isSheetHidden()) x.sh.hideSheet();
+    } catch (err) {
+      console.error("tab " + x.name + " failed: " + err);
+    }
+  });
+
+  // 3) Index
+  writeIndex_(ss, sorted);
+  try { ss.setActiveSheet(active); } catch (err) { /* sheet may be gone */ }
+}
+
+/** One row per sheet (except Index itself): group | clickable name | description. Skipped when nothing changed. */
+function writeIndex_(ss, sorted) {
+  const sh = ss.getSheetByName(INDEX_SHEET);
+  if (!sh) return;
+  const n = INDEX_HEADER.length;
+  const rows = sorted.filter(function (x) { return x.name !== INDEX_SHEET; });
+  const lastR = lastRow_(sh);
+
+  const want = rows.map(function (x) { return x.c.group + "|" + x.name; }).join("\n");
+  const have = lastR >= 2
+    ? sh.getRange(2, 1, lastR - 1, 2).getValues().map(function (r) { return r[0] + "|" + r[1]; }).join("\n")
+    : "";
+  if (want === have) return;
+
+  const clearTo = Math.max(lastR, rows.length + 1);
+  growTo_(sh, clearTo);
+  if (clearTo >= 2) sh.getRange(2, 1, clearTo - 1, n).clearContent();
+  if (!rows.length) return;
+
+  sh.getRange(2, 1, rows.length, n).setNumberFormat("@");   // "2026-10" must stay text, not become a date
+  sh.getRange(2, 1, rows.length, 1).setValues(rows.map(function (x) { return [x.c.group]; }));
+  sh.getRange(2, 3, rows.length, 1).setValues(rows.map(function (x) { return [x.c.desc]; }));
+  sh.getRange(2, 2, rows.length, 1).setRichTextValues(rows.map(function (x) {
+    return [SpreadsheetApp.newRichTextValue().setText(x.name).setLinkUrl("#gid=" + x.sh.getSheetId()).build()];
+  }));
+}
+
+function indexSpec_() {
+  return { name: INDEX_SHEET, header: INDEX_HEADER, bg: "#F1F3F4", index: 0,
+           widths: [220, 240, 340], resetBody: true, notes: null };
+}
 
 function readingsSpec_(name) {
   return { name: name, header: READINGS_HEADER, bg: "#E8EAED", index: 2,
@@ -1064,7 +1390,17 @@ function archiveSpec_(month) {
 
 function reportSpec_() {
   return { name: REPORT_SHEET, header: REPORT_HEADER, bg: "#FCE8E6", index: 0,
-           widths: [150, 200, 120, 110, 190], resetBody: false, notes: reportNotes_ };
+           widths: [150, 200, 120, 110, 190, 280], resetBody: false, notes: reportNotes_ };
+}
+
+function ackSpec_() {
+  return { name: ACK_SHEET, header: ACK_HEADER, bg: "#E8F0FE", index: 3,
+           widths: [150, 200, 180, 220, 200, 160, 110, 100], resetBody: false, notes: ackNotes_ };
+}
+
+function ackArchiveSpec_(month) {
+  return { name: ACK_ARCHIVE_PREFIX + month, header: ACK_HEADER, bg: "#C6DAFC", index: 9999,
+           widths: [150, 200, 180, 220, 200, 160, 110, 100], resetBody: false, notes: null };
 }
 
 function summarySpec_() {
@@ -1079,11 +1415,29 @@ function setupSheets() {
 }
 
 function setupSheets_(ss) {
+  migrateAckSheetName_(ss);   // "Acknowledgements" -> "Ack" (before ensureSheet_ so no empty duplicate is created)
+  migrateReportLayout_(ss);   // before ensureSheet_: the old notes block sat in column G
   ensureSheet_(ss, reportSpec_(), true);
   ensureSheet_(ss, summarySpec_(), true);
   ensureSheet_(ss, readingsSpec_(readingsName_(new Date(), ss.getSpreadsheetTimeZone())), true);
+  if (ss.getSheetByName(ACK_SHEET)) ensureSheet_(ss, ackSpec_(), true);  // refresh notes only if it exists
   removeLegacySummaries_(ss);
   refreshReportBlock_(ss); // notes rewrite wipes the state block column; rebuild it
+  try {
+    organizeSheets_(ss);
+  } catch (err) {
+    console.error("organizeSheets failed: " + err);
+  }
+}
+
+/** Report used to have 5 table columns + notes in G. Clear everything right of the table once. */
+function migrateReportLayout_(ss) {
+  const sh = ss.getSheetByName(REPORT_SHEET);
+  if (!sh) return;
+  const n = REPORT_HEADER.length;
+  if (sh.getRange(1, n).getValue() === REPORT_HEADER[n - 1]) return;   // already migrated
+  const cols = sh.getMaxColumns() - n + 1;
+  if (cols > 0) sh.getRange(1, n, sh.getMaxRows(), cols).clearContent();
 }
 
 /** Daily_/Weekly_/Monthly_Summary were merged into "Summary" (derived data: rebuildAllSummaries refills it). */
