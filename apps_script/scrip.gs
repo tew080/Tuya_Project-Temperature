@@ -681,28 +681,70 @@ function appendAcks_(ss, rows) {
 }
 
 function parseAck_(detail) {
+  // Prefer right-anchored markers so a rare "|" inside a name does not shift fields.
   const s = str_(detail);
-  const m = /^(.*) \| รับทราบโดย (.*) \| ตำแหน่ง: (.*)$/.exec(s);
-  return m ? { title: m[1].trim(), name: m[2].trim(), position: m[3].trim() }
-           : { title: s, name: "", position: "" };
+  const pos = s.lastIndexOf(" | ตำแหน่ง: ");
+  if (pos < 0) return { title: s, name: "", position: "" };
+  const position = s.slice(pos + " | ตำแหน่ง: ".length).trim();
+  const head = s.slice(0, pos);
+  const mid = head.lastIndexOf(" | รับทราบโดย ");
+  if (mid < 0) return { title: s, name: "", position: position };
+  return {
+    title: head.slice(0, mid).trim(),
+    name: head.slice(mid + " | รับทราบโดย ".length).trim(),
+    position: position
+  };
 }
 
 function parseStep_(detail) {
+  // Right-anchored: ตำแหน่ง, ทำโดย, ข้อ N: — tolerates "|" inside free text.
   const s = str_(detail);
-  const m = /^(.*?) \| (.*?) \| ข้อ (\d+): (.*) \| ทำโดย (.*) \| ตำแหน่ง: (.*)$/.exec(s);
-  return m
-    ? { title: m[1].trim(), topic: m[2].trim(), number: Number(m[3]), text: m[4].trim(),
-        name: m[5].trim(), position: m[6].trim() }
-    : { title: s, topic: "", number: "", text: "", name: "", position: "" };
+  const pos = s.lastIndexOf(" | ตำแหน่ง: ");
+  if (pos < 0) return { title: s, topic: "", number: "", text: "", name: "", position: "" };
+  const position = s.slice(pos + " | ตำแหน่ง: ".length).trim();
+  const head = s.slice(0, pos);
+  const by = head.lastIndexOf(" | ทำโดย ");
+  if (by < 0) return { title: s, topic: "", number: "", text: "", name: "", position: position };
+  const name = head.slice(by + " | ทำโดย ".length).trim();
+  const left = head.slice(0, by);
+  const step = left.match(/ \| ข้อ (\d+): (.*)$/);
+  if (!step) return { title: left.trim(), topic: "", number: "", text: "", name: name, position: position };
+  const before = left.slice(0, step.index);
+  const number = Number(step[1]);
+  const stepText = step[2].trim();
+  const sep = before.indexOf(" | ");
+  if (sep < 0) {
+    return { title: before.trim(), topic: "", number: number, text: stepText, name: name, position: position };
+  }
+  return {
+    title: before.slice(0, sep).trim(),
+    topic: before.slice(sep + 3).trim(),
+    number: number,
+    text: stepText,
+    name: name,
+    position: position
+  };
 }
 
 /** ACTION_ACKNOWLEDGED detail = "<title> | <guide title> | รับทราบผลดำเนินการโดย <name> | ตำแหน่ง: <position>" */
 function parseActionAck_(detail) {
   const s = str_(detail);
-  const m = /^(.*) \| (.*) \| รับทราบผลดำเนินการโดย (.*) \| ตำแหน่ง: (.*)$/.exec(s);
-  return m
-    ? { title: m[1].trim(), topic: m[2].trim(), name: m[3].trim(), position: m[4].trim() }
-    : { title: s, topic: "", name: "", position: "" };
+  const pos = s.lastIndexOf(" | ตำแหน่ง: ");
+  if (pos < 0) return { title: s, topic: "", name: "", position: "" };
+  const position = s.slice(pos + " | ตำแหน่ง: ".length).trim();
+  const head = s.slice(0, pos);
+  const mid = head.lastIndexOf(" | รับทราบผลดำเนินการโดย ");
+  if (mid < 0) return { title: s, topic: "", name: "", position: position };
+  const left = head.slice(0, mid);
+  const name = head.slice(mid + " | รับทราบผลดำเนินการโดย ".length).trim();
+  const sep = left.indexOf(" | ");
+  if (sep < 0) return { title: left.trim(), topic: "", name: name, position: position };
+  return {
+    title: left.slice(0, sep).trim(),
+    topic: left.slice(sep + 3).trim(),
+    name: name,
+    position: position
+  };
 }
 
 function stepText_(number, text) { return number === "" ? text : "ข้อ " + number + ": " + text; }
