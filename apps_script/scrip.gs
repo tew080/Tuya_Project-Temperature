@@ -2,7 +2,7 @@
  * Tuya T307 Monitor — pharmacy storage temperature logger
  * Sheets: Readings_YYYY-MM-DD (raw, current month) | YYYY-MM (raw archive of an old month)
  *         | Report (today's alerts) | Summary (day / week / month in one sheet)
- *         | Ack (who pressed "รับทราบเหตุการณ์" in Telegram, current month)
+ *         | Ack (every Telegram button press, one row each: "รับทราบเหตุการณ์" and "ดำเนินการแล้ว" per guide step, current month)
  *         | Ack_YYYY-MM (Ack archive of an old month)
  *         | Index (table of contents with links; tabs are also coloured and ordered automatically)
  * Status vocabulary (same as the Python system):
@@ -10,8 +10,8 @@
  *   Report   : TEMP LOW | TEMP HIGH | HUMIDITY HIGH | OFFLINE |
  *              TEMP RECOVERED | HUMIDITY RECOVERED | ONLINE
  * Report is derived from Readings only (Readings log every state change).
- * Events batches: only "ACKNOWLEDGED" rows are used (Ack sheet + Report column F);
- * other events duplicate Readings and are ignored.
+ * Events batches: only "ACKNOWLEDGED" rows (Ack sheet + Report column F) and "STEP_DONE" rows
+ * (Ack sheet only) are used; other events duplicate Readings and are ignored.
  * Limits/intervals shown in the explanation blocks are sent by the Python system in "setup".
  *
  * Summary (rolling, current month; weeks = Monday..Sunday, clipped to the month)
@@ -26,8 +26,8 @@
  *   Summary month rows      : last KEEP_MONTHS months (including the current one)
  *   Raw data                : Readings_ day sheets stay for the current month; when a month ends they are merged
  *                             into one sheet named "YYYY-MM", which is deleted after KEEP_MONTHS months
- *   Ack                     : the sheet "Ack" holds the current month only; when a month ends its rows move
- *                             to the sheet "Ack_YYYY-MM", which is deleted after KEEP_MONTHS months
+ *   Ack                     : the sheet "Ack" holds the current month only; when a month ends its rows
+ *                             move to "Ack_YYYY-MM", which is deleted after KEEP_MONTHS months
  *                             (the old sheet name "Acknowledgements" is renamed to "Ack" automatically)
  *
  * Summaries are refreshed by an hourly trigger (run installTriggers once) and, in addition, about
@@ -94,9 +94,17 @@ const ACK_SHEET = "Ack";
 const LEGACY_ACK_SHEET = "Acknowledgements";          // old name: renamed to ACK_SHEET automatically
 const ACK_ARCHIVE_PREFIX = ACK_SHEET + "_";
 const ACK_ARCHIVE_RE = /^Ack_(\d{4}-\d{2})$/;
-const ACK_HEADER = ["วัน-เวลาที่รับทราบ", "ชื่ออุปกรณ์", "รหัสอุปกรณ์", "เหตุการณ์",
-                    "ผู้รับทราบ", "ตำแหน่ง", "อุณหภูมิ (°C)", "ความชื้น (%)"];
-const ACK_FORMATS = [TS_FORMAT, "@", "@", "@", "@", "@", "0.0", "0.0"];
+// One row = one button press of one person. Column E tells which button; F and G are used by "ดำเนินการ" rows only.
+const TYPE_ACK = "✅ รับทราบ";
+const TYPE_STEP = "📝 ดำเนินการ";
+const ACK_HEADER = ["วัน-เวลา", "ชื่ออุปกรณ์", "รหัสอุปกรณ์", "เหตุการณ์", "ประเภท",
+                    "ข้อควรปฏิบัติ", "ขั้นตอนที่ดำเนินการ", "ผู้ดำเนินการ", "ตำแหน่ง", "อุณหภูมิ (°C)", "ความชื้น (%)"];
+const ACK_FORMATS = [TS_FORMAT, "@", "@", "@", "@", "@", "@", "@", "@", "0.0", "0.0"];
+const ACK_WIDTHS = [150, 200, 180, 240, 120, 230, 400, 200, 160, 110, 100];
+// Layouts that were replaced (migrated automatically by migrateAckLayout_)
+const OLD_ACK_COL_E = "ผู้รับทราบ";                          // old 8-column Ack: [time, device, id, event, name, position, temp, hum]
+const OLD_ACTION_RE = /^Action(?:_(\d{4}-\d{2}))?$/;
+const OLD_ACTION_COL_A = "วัน-เวลาที่ดำเนินการ";
 
 // One Summary sheet: day / week / month rows share the same columns.
 const T_DAY = "รายวัน";
@@ -230,12 +238,16 @@ function reportNotes_() {
 
 function ackNotes_() {
   return [
-    "คำอธิบาย: ประวัติการกดปุ่ม \"รับทราบเหตุการณ์\" ใน Telegram (ระบบหลักต้องตั้ง ACK_ENABLED=1)",
-    "• 1 แถว = การรับทราบ 1 ครั้งของ 1 คน ต่อ 1 เหตุการณ์ (กดซ้ำไม่บันทึกซ้ำ)",
+    "คำอธิบาย: ประวัติการกดปุ่มใน Telegram ทั้งหมดอยู่ที่ชีตนี้ (ตั้ง ACK_ENABLED=1 และ STEP_ENABLED=1 ในระบบหลัก)(Acknowledgement)",
+    "• 1 แถว = การกด 1 ครั้งของ 1 คน เรียงตามเวลา อ่านจากบนลงล่างจะเห็นลำดับว่าใครทำอะไรต่อจากใคร",
+    "• ประเภท  " + TYPE_ACK + " = กดปุ่ม รับทราบเหตุการณ์   |   " + TYPE_STEP + " = กดปุ่ม ดำเนินการแล้ว ของแต่ละข้อ",
+    "• ข้อควรปฏิบัติ / ขั้นตอนที่ดำเนินการ ใช้เฉพาะแถว " + TYPE_STEP + " (แถว " + TYPE_ACK + " เว้นว่าง)",
+    "• ดูเฉพาะแบบใดแบบหนึ่ง: ใช้ตัวกรองที่คอลัมน์ ประเภท (ข้อมูล > สร้างตัวกรอง)",
+    "• ไม่มีแถวซ้ำ: รับทราบซ้ำไม่บันทึกซ้ำ และข้อที่มีคนกดแล้ว คนอื่นกดซ้ำไม่ได้",
     "• วัน-เวลา = เวลาที่ระบบหลักบันทึก อาจช้ากว่าเวลากดจริงได้ไม่เกิน 1 รอบการอ่านเซ็นเซอร์",
-    "• ผู้รับทราบ = ชื่อบัญชี Telegram (@username) | ตำแหน่ง = จับคู่จาก TELEGRAM_STAFF ใน .env",
+    "• ผู้ดำเนินการ = ชื่อบัญชี Telegram | ตำแหน่ง = จับคู่จาก TELEGRAM_STAFF ใน .env",
     "   ถ้ายังไม่ลงทะเบียน จะแสดง ไม่ระบุตำแหน่ง",
-    "• รายชื่อเดียวกันถูกต่อท้ายแถวเหตุการณ์ในชีต Report ของวันนี้ด้วย (คอลัมน์ ผู้รับทราบ)",
+    "• รายชื่อคนที่กดรับทราบถูกต่อท้ายแถวเหตุการณ์ในชีต Report ของวันนี้ด้วย (คอลัมน์ ผู้รับทราบ)",
     "• ชีตนี้เก็บเฉพาะเดือนปัจจุบัน เมื่อขึ้นเดือนใหม่ แถวของเดือนเก่าจะถูกย้ายไปชีต " + ACK_ARCHIVE_PREFIX + "ปี-เดือน (เช่น " + ACK_ARCHIVE_PREFIX + "2026-10)",
     "• ชีต " + ACK_ARCHIVE_PREFIX + "ปี-เดือน เก็บย้อนหลัง " + keepText_() + " เก่ากว่านั้นจะถูกลบอัตโนมัติ"
   ];
@@ -325,7 +337,7 @@ function append_(req) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   let written;
   if (req.sheet === READINGS_PREFIX) written = appendReadings_(ss, req.rows, batchId);
-  else if (req.sheet === "Events") written = appendAcks_(ss, req.rows); // only ACKNOWLEDGED rows are used
+  else if (req.sheet === "Events") written = appendAcks_(ss, req.rows); // ACKNOWLEDGED + STEP_DONE rows are used
   else throw new Error("Unknown sheet");
 
   if (cacheKey) cache.put(cacheKey, "1", DEDUP_TTL);
@@ -611,42 +623,52 @@ function migrateAckSheetName_(ss) {
   if (legacy && !ss.getSheetByName(ACK_SHEET)) legacy.setName(ACK_SHEET);
 }
 
-/** Events row: [ts, location, device_id, event, temp, hum, detail]; only event "ACKNOWLEDGED" is used.
- *  detail = "<title> | รับทราบโดย <name> | ตำแหน่ง: <position>". Bad rows are skipped, never thrown:
- *  a throw would make the client retry the same Events batch forever. */
+/** Events row: [ts, location, device_id, event, temp, hum, detail]. Events "ACKNOWLEDGED" and "STEP_DONE" both
+ *  become ONE row each in the Ack sheet (column E tells which); other events are ignored.
+ *  ACKNOWLEDGED detail = "<title> | รับทราบโดย <n> | ตำแหน่ง: <position>"
+ *  STEP_DONE detail    = "<title> | <guide title> | ข้อ <n>: <step text> | ทำโดย <name> | ตำแหน่ง: <position>"
+ *  Bad rows are skipped, never thrown: a throw would make the client retry the same Events batch forever. */
 function appendAcks_(ss, rows) {
-  const acks = [];
+  migrateAckLayout_(ss);   // old 8-column Ack / separate Action sheets -> this layout (no-op once done)
+  const out = [];
+  const acks = [];         // acknowledgements only: they are also listed in the Report sheet
   rows.forEach(function (row) {
     if (!Array.isArray(row) || row.length < 7) return;
-    if (str_(row[3]).toUpperCase() !== "ACKNOWLEDGED") return;
+    const kind = str_(row[3]).toUpperCase();
+    if (kind !== "ACKNOWLEDGED" && kind !== "STEP_DONE") return;
     const ts = new Date(row[0]);
-    if (isNaN(ts.getTime())) { console.error("ack skipped: invalid timestamp"); return; }
-    const p = parseAck_(row[6]);
-    acks.push({
-      ts: ts, device: str_(row[1]), deviceId: str_(row[2]), title: p.title,
-      name: p.name, position: p.position, temp: num_(row[4]), hum: num_(row[5])
-    });
+    if (isNaN(ts.getTime())) { console.error(kind + " skipped: invalid timestamp"); return; }
+    const device = str_(row[1]), deviceId = str_(row[2]), temp = num_(row[4]), hum = num_(row[5]);
+    if (kind === "ACKNOWLEDGED") {
+      const p = parseAck_(row[6]);
+      acks.push({ ts: ts, device: device, deviceId: deviceId, title: p.title,
+                  name: p.name, position: p.position, temp: temp, hum: hum });
+      out.push([ts, device, deviceId, p.title, TYPE_ACK, "", "", p.name, p.position, temp, hum]);
+    } else {
+      const p = parseStep_(row[6]);
+      out.push([ts, device, deviceId, p.title, TYPE_STEP, p.topic, stepText_(p.number, p.text),
+                p.name, p.position, temp, hum]);
+    }
   });
-  if (acks.length === 0) return 0;
+  if (out.length === 0) return 0;
+  out.sort(function (a, b) { return a[0] - b[0]; });
 
-  migrateAckSheetName_(ss);
   const sheet = ensureSheet_(ss, ackSpec_(), false);
   const start = lastRow_(sheet) + 1;
-  growTo_(sheet, start + acks.length - 1);
-  const values = acks.map(function (a) {
-    return [a.ts, a.device, a.deviceId, a.title, a.name, a.position, a.temp, a.hum];
-  });
-  const range = sheet.getRange(start, 1, values.length, ACK_HEADER.length);
-  range.setNumberFormats(values.map(function () { return ACK_FORMATS; }));  // "@" first: no formula injection
-  range.setValues(values);
+  growTo_(sheet, start + out.length - 1);
+  const range = sheet.getRange(start, 1, out.length, ACK_HEADER.length);
+  range.setNumberFormats(out.map(function () { return ACK_FORMATS; }));  // "@" first: no formula injection
+  range.setValues(out);
 
   // The history is stored. A Report failure must NOT fail the batch (the retry would duplicate rows).
-  try {
-    attachAcksToReport_(ss, acks);
-  } catch (err) {
-    console.error("Report ack update failed: " + err);
+  if (acks.length) {
+    try {
+      attachAcksToReport_(ss, acks);
+    } catch (err) {
+      console.error("Report ack update failed: " + err);
+    }
   }
-  return acks.length;
+  return out.length;
 }
 
 function parseAck_(detail) {
@@ -654,6 +676,24 @@ function parseAck_(detail) {
   const m = /^(.*) \| รับทราบโดย (.*) \| ตำแหน่ง: (.*)$/.exec(s);
   return m ? { title: m[1].trim(), name: m[2].trim(), position: m[3].trim() }
            : { title: s, name: "", position: "" };
+}
+
+function parseStep_(detail) {
+  const s = str_(detail);
+  const m = /^(.*?) \| (.*?) \| ข้อ (\d+): (.*) \| ทำโดย (.*) \| ตำแหน่ง: (.*)$/.exec(s);
+  return m
+    ? { title: m[1].trim(), topic: m[2].trim(), number: Number(m[3]), text: m[4].trim(),
+        name: m[5].trim(), position: m[6].trim() }
+    : { title: s, topic: "", number: "", text: "", name: "", position: "" };
+}
+
+function stepText_(number, text) { return number === "" ? text : "ข้อ " + number + ": " + text; }
+
+/** Manual test from the editor: writes one sample "ดำเนินการ" row to Ack (delete it afterwards). */
+function testStepRow() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  appendAcks_(ss, [[new Date().toISOString(), "ตู้ทดสอบ", "dev-test", "STEP_DONE", 5.2, 55,
+    "TEMPERATURE TOO HIGH | ข้อควรปฏิบัติ: ตู้เย็นเก็บวัคซีนเสีย | ข้อ 1: ทดสอบ | ทำโดย ทดสอบ | ตำแหน่ง: ทดสอบ"]]);
 }
 
 /** Add "name – position (HH:mm)" to the newest matching abnormal Report row of that device. */
@@ -736,8 +776,12 @@ function archiveAcks_(ss, tz) {
 
 /** Add rows to the sheet "Ack_YYYY-MM" (existing rows kept, duplicates removed, sorted by time). */
 function mergeAckArchive_(ss, month, newRows) {
+  mergeAckSheet_(ss, ackArchiveSpec_(month), newRows);
+}
+
+function mergeAckSheet_(ss, spec, newRows) {
   const n = ACK_HEADER.length;
-  const sh = ensureSheet_(ss, ackArchiveSpec_(month), false);
+  const sh = ensureSheet_(ss, spec, false);
   const last = lastRow_(sh);
   const existing = last >= 2
     ? sh.getRange(2, 1, last - 1, n).getValues().filter(function (r) { return r[0] !== ""; })
@@ -747,7 +791,7 @@ function mergeAckArchive_(ss, month, newRows) {
   const seen = {};
   const merged = [];
   existing.concat(newRows).forEach(function (r) {
-    const key = [time(r), r[1], r[2], r[3], r[4]].join("|");
+    const key = [time(r), r[1], r[2], r[3], r[4], r[5], r[6], r[7]].join("|");   // time, device, id, alarm, type, guide, step, person
     if (seen[key]) return;
     seen[key] = true;
     merged.push(r);
@@ -758,7 +802,73 @@ function mergeAckArchive_(ss, month, newRows) {
   const range = sh.getRange(2, 1, merged.length, n);
   range.setNumberFormats(merged.map(function () { return ACK_FORMATS; }));
   range.setValues(merged);
+  if (merged.length < existing.length) {
+    sh.getRange(2 + merged.length, 1, existing.length - merged.length, n).clearContent();   // duplicates removed: clear the tail
+  }
   if (lastRow_(sh) - 1 !== merged.length) throw new Error("ack archive row count mismatch");
+}
+
+/**
+ * One-time layout migration (safe to run again; does nothing when everything is migrated):
+ *   1) "Ack" and "Ack_YYYY-MM" in the old 8-column layout (…, ผู้รับทราบ, ตำแหน่ง, temp, hum) -> 11 columns
+ *      (every old row is an acknowledgement: ประเภท = TYPE_ACK).
+ *   2) the separate "Action" / "Action_YYYY-MM" sheets -> their rows are merged into Ack / Ack_YYYY-MM, then the sheets are deleted.
+ */
+function migrateAckLayout_(ss) {
+  const names = ss.getSheets().map(function (s) { return s.getName(); });
+  names.forEach(function (name) {
+    if (name !== ACK_SHEET && !ACK_ARCHIVE_RE.test(name)) return;
+    const sh = ss.getSheetByName(name);
+    if (sh.getRange(1, 5).getValue() !== OLD_ACK_COL_E) return;     // already migrated
+    const am = ACK_ARCHIVE_RE.exec(name);
+    migrateOldAckSheet_(ss, sh, am ? ackArchiveSpec_(am[1]) : ackSpec_());
+  });
+
+  const tz = ss.getSpreadsheetTimeZone();
+  const thisMonth = Utilities.formatDate(new Date(), tz, J_MONTH);
+  names.forEach(function (name) {
+    if (!OLD_ACTION_RE.test(name)) return;
+    const sh = ss.getSheetByName(name);
+    if (!sh || sh.getRange(1, 1).getValue() !== OLD_ACTION_COL_A) return;
+    const last = lastRow_(sh);
+    const byMonth = {};
+    if (last >= 2) {
+      // old: [time, device, id, alarm, guide, step no., step text, name, position, temp, hum]
+      sh.getRange(2, 1, last - 1, 11).getValues().forEach(function (r) {
+        if (!(r[0] instanceof Date)) return;
+        const m = Utilities.formatDate(r[0], tz, J_MONTH);
+        (byMonth[m] = byMonth[m] || []).push(
+          [r[0], r[1], r[2], r[3], TYPE_STEP, r[4], stepText_(r[5], r[6]), r[7], r[8], r[9], r[10]]);
+      });
+    }
+    Object.keys(byMonth).sort().forEach(function (m) {
+      mergeAckSheet_(ss, m === thisMonth ? ackSpec_() : ackArchiveSpec_(m), byMonth[m]);
+    });
+    ss.deleteSheet(sh);                                             // only after every merge succeeded
+  });
+}
+
+function migrateOldAckSheet_(ss, sh, spec) {
+  const n = ACK_HEADER.length;
+  const last = lastRow_(sh);
+  const rows = last >= 2
+    ? sh.getRange(2, 1, last - 1, 8).getValues()
+        .filter(function (r) { return r.some(function (v) { return v !== ""; }); })
+        .map(function (r) { return [r[0], r[1], r[2], r[3], TYPE_ACK, "", "", r[4], r[5], r[6], r[7]]; })
+    : [];
+
+  // The old explanation block sat right of the old table (columns J..): it would now cover the new columns.
+  const maxC = sh.getMaxColumns();
+  if (maxC > 8) sh.getRange(1, 9, sh.getMaxRows(), maxC - 8).clear();
+  if (sh.getMaxColumns() < n) sh.insertColumnsAfter(sh.getMaxColumns(), n - sh.getMaxColumns());
+
+  if (rows.length) {
+    const range = sh.getRange(2, 1, rows.length, n);
+    range.setNumberFormats(rows.map(function () { return ACK_FORMATS; }));
+    range.setValues(rows);
+  }
+  if (last - 1 > rows.length) sh.getRange(2 + rows.length, 1, last - 1 - rows.length, n).clearContent();
+  ensureSheet_(ss, spec, true);   // header differs now: rewrites header + widths + explanation block
 }
 
 // ── Summary (rolling: day -> week -> month, in one sheet) ───────────────────
@@ -860,6 +970,7 @@ function refreshAllSummaries_() {
 function maintainRetention_(ss, tz) {
   archiveOldMonths_(ss, tz);
   migrateAckSheetName_(ss);
+  migrateAckLayout_(ss);
   try {
     archiveAcks_(ss, tz);                    // a failure here must not block the other steps
   } catch (err) {
@@ -1270,7 +1381,7 @@ function pruneArchives_(ss, tz) {
 const INDEX_SHEET = "Index";
 const INDEX_HEADER = ["กลุ่ม", "ชีต (คลิกเพื่อเปิด)", "คำอธิบาย"];
 
-// true = hide the old-month archive sheets ("YYYY-MM" and "Ack_YYYY-MM") to keep the tab bar short.
+// true = hide the old-month archive sheets ("YYYY-MM", "Ack_YYYY-MM") to keep the tab bar short.
 // They stay in View > Hidden sheets. Off by default: links in Index may not open a hidden sheet.
 const HIDE_ARCHIVES = false;
 
@@ -1284,12 +1395,12 @@ function classifySheet_(name) {
   if (name === INDEX_SHEET) return { rank: 0, group: "สารบัญ", desc: "", color: TAB_COLORS.index };
   if (name === SUMMARY_SHEET) return { rank: 1, group: "หลัก", desc: "สรุปรายวัน / รายสัปดาห์ / รายเดือน", color: TAB_COLORS.summary };
   if (name === REPORT_SHEET) return { rank: 2, group: "หลัก", desc: "เหตุการณ์ผิดปกติของวันนี้", color: TAB_COLORS.report };
-  if (name === ACK_SHEET) return { rank: 3, group: "หลัก", desc: "ประวัติรับทราบเหตุการณ์ เดือนปัจจุบัน", color: TAB_COLORS.ack };
+  if (name === ACK_SHEET) return { rank: 3, group: "หลัก", desc: "ประวัติรับทราบและดำเนินการตามขั้นตอน เดือนปัจจุบัน", color: TAB_COLORS.ack };
   const day = /^Readings_(\d{4}-\d{2}-\d{2})$/.exec(name);
   if (day) return { rank: 4, group: "ค่าที่อ่านได้รายวัน (เดือนนี้)", desc: "ข้อมูลดิบวันที่ " + day[1], color: TAB_COLORS.day };
   if (/^\d{4}-\d{2}$/.test(name)) return { rank: 5, group: "ข้อมูลดิบเดือนเก่า", desc: "ข้อมูลดิบทั้งเดือน " + name, color: TAB_COLORS.archive };
   const ack = ACK_ARCHIVE_RE.exec(name);
-  if (ack) return { rank: 6, group: "รับทราบเดือนเก่า", desc: "ประวัติรับทราบเหตุการณ์ เดือน " + ack[1], color: TAB_COLORS.ackArchive };
+  if (ack) return { rank: 6, group: "รับทราบเดือนเก่า", desc: "ประวัติรับทราบและดำเนินการ เดือน " + ack[1], color: TAB_COLORS.ackArchive };
   return { rank: 7, group: "อื่น ๆ", desc: "", color: null };
 }
 
@@ -1395,12 +1506,12 @@ function reportSpec_() {
 
 function ackSpec_() {
   return { name: ACK_SHEET, header: ACK_HEADER, bg: "#E8F0FE", index: 3,
-           widths: [150, 200, 180, 220, 200, 160, 110, 100], resetBody: false, notes: ackNotes_ };
+           widths: ACK_WIDTHS, resetBody: false, notes: ackNotes_ };
 }
 
 function ackArchiveSpec_(month) {
   return { name: ACK_ARCHIVE_PREFIX + month, header: ACK_HEADER, bg: "#C6DAFC", index: 9999,
-           widths: [150, 200, 180, 220, 200, 160, 110, 100], resetBody: false, notes: null };
+           widths: ACK_WIDTHS, resetBody: false, notes: null };
 }
 
 function summarySpec_() {
@@ -1416,6 +1527,7 @@ function setupSheets() {
 
 function setupSheets_(ss) {
   migrateAckSheetName_(ss);   // "Acknowledgements" -> "Ack" (before ensureSheet_ so no empty duplicate is created)
+  migrateAckLayout_(ss);      // old 8-column Ack and the separate Action sheets -> one Ack layout
   migrateReportLayout_(ss);   // before ensureSheet_: the old notes block sat in column G
   ensureSheet_(ss, reportSpec_(), true);
   ensureSheet_(ss, summarySpec_(), true);
