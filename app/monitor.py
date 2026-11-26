@@ -104,6 +104,10 @@ def run(settings: Settings) -> None:
                 f"{f'{ack.resume_after}s' if ack.suppress_repeat else 'off'} | "
                 f"pin: {'on' if ack.pin else 'off'} | staff registered: {len(ack.staff)}"
             )
+            if ack.ack_position:
+                print(f"ACK position (fixed): {ack.ack_position}")
+            if ack.action_ack_position:
+                print(f"Action-ACK position (fixed): {ack.action_ack_position}")
         print(f"Step checklist buttons: {'on' if ack.steps else 'off'}")
         print(f"Configured devices: {len(settings.devices)}")
         timing = settings.timing
@@ -200,6 +204,10 @@ def run(settings: Settings) -> None:
                     logger.log_event(done.device, done.reading, "ACKNOWLEDGED", done.detail)
                 for step in ack_store.drain_steps():  # ticked guide steps -> Events sheet (sheet "Action")
                     logger.log_event(step.device, step.reading, "STEP_DONE", step.detail)
+                for aack in ack_store.drain_action_acks():  # รับทราบผลดำเนินการ -> Events / Ack
+                    logger.log_event(
+                        aack.device, aack.reading, "ACTION_ACKNOWLEDGED", aack.detail
+                    )
                 send_connectivity(connectivity, logger)
                 logger.flush()
                 notifier.retry_pending()
@@ -228,6 +236,10 @@ def run(settings: Settings) -> None:
                 logger.log_event(done.device, done.reading, "ACKNOWLEDGED", done.detail)
             for step in ack_store.drain_steps():
                 logger.log_event(step.device, step.reading, "STEP_DONE", step.detail)
+            for aack in ack_store.drain_action_acks():
+                logger.log_event(
+                    aack.device, aack.reading, "ACTION_ACKNOWLEDGED", aack.detail
+                )
             logger.flush()
         except Exception as error:
             print("Final flush error (records stay in the local spool):", error)

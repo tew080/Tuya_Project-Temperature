@@ -31,7 +31,7 @@ from pathlib import Path
 
 import requests
 
-from .ack_store import Ack, AckStore, StepDone
+from .ack_store import Ack, AckStore, ActionAck, StepDone
 from .guide_pages import GUIDE_PAGES, GUIDE_STEPS, GuidePages
 from .line_notifier import BRAND_HEADER, FOOTER_TEXT
 from .models import Device, Reading
@@ -53,8 +53,10 @@ CB_BACK = "g:back"
 CB_ACK = "ack"                  # constant: the episode is looked up from the message id
 CB_STEP_OPEN = "s:t:"           # + guide key        -> post the checklist of that guide
 CB_STEP_DONE = "s:d:"           # + guide key + ":" + step number -> mark the step done
+CB_ACTION_ACK = "aack:"         # + guide key        -> "รับทราบผลดำเนินการ" on a checklist
 GUIDES_BUTTON = "📋 ข้อควรปฏิบัติ / บันทึกการดำเนินการ"
 ACK_BUTTON = "✅ รับทราบเหตุการณ์"
+ACTION_ACK_BUTTON = "✅ รับทราบผลดำเนินการ"
 MAX_TRACKED_MESSAGES = 200      # messages whose buttons stay usable
 
 # Telegram has no per-message colors: the LINE header color becomes a status emoji.
@@ -137,12 +139,13 @@ def guides_keyboard(urls: dict[str, str], steps: bool) -> dict:
 
 
 def checklist_keyboard(key: str, done: set[int] | dict[int, object]) -> dict:
-    """One button per step; a ticked step shows ✅ (pressing it again changes nothing)."""
+    """One button per step + the action-acknowledgement button at the bottom."""
     rows = []
     for number in range(1, len(GUIDE_STEPS[key]) + 1):
         label = (f"✅ ข้อ {number} — บันทึกแล้ว" if number in done
                  else f"☐ ข้อ {number} — ดำเนินการแล้ว")
         rows.append([{"text": label, "callback_data": f"{CB_STEP_DONE}{key}:{number}"}])
+    rows.append([{"text": ACTION_ACK_BUTTON, "callback_data": f"{CB_ACTION_ACK}{key}"}])
     return {"inline_keyboard": rows}
 
 
@@ -591,6 +594,9 @@ class TelegramNotifier:
         if data == CB_ACK:
             self._handle_ack(query, query_id, message_id)
             return
+        if data.startswith(CB_ACTION_ACK):
+            self._handle_action_ack(query, query_id, message_id, data)
+            return
         if data.startswith(CB_STEP_DONE):
             self._handle_step_done(query, query_id, message_id, data)
             return
@@ -615,7 +621,9 @@ class TelegramNotifier:
             return
         episode = ctx.episode
 
-        user_id, name, position = self._who(query)
+        user_id, name, _ = self._who(query)
+        # Fixed position for the event-ack button (ACK_POSITION); falls back to "ไม่ระบุตำแหน่ง"
+        position = (self._acks.cfg.ack_position or "").strip() or "ไม่ระบุตำแหน่ง"
 
         is_new = self._acks.add(Ack(
             episode=episode, user_id=user_id, name=name, position=position,
@@ -680,7 +688,59 @@ class TelegramNotifier:
         url = self._guides.urls.get(sctx.key)
         if url:
             lines.append(f'📋 <a href="{escape(url, quote=True)}">เปิดหน้าข้อควรปฏิบัติ</a>')
+        # action acknowledgements ("รับทราบผลดำเนินการ")
+        action_acks = self._acks.action_acks(sctx.episode, sctx.key) if self._acks else []
+        if action_acks:
+            lines.append(SEPARATOR)
+            lines.append("✅ <b>รับทราบผลดำเนินการแล้ว</b>")
+            for number, aack in enumerate(action_acks, 1):
+                lines.append(
+                    f"{number}. {_esc(aack.name)} — {_esc(aack.position)} "
+                    f"<i>({aack.ts:%H:%M})</i>"
+                )
         return "\n".join(lines)[:MAX_MESSAGE_LENGTH]
+
+    def _handle_action_ack(
+        self, query: dict, query_id: str, message_id: int | None, data: str
+    ) -> None:
+        """Record "รับทราบผลดำเนินการ" on a checklist (fixed position from ACTION_ACK_POSITION)."""
+        key = data[len(CB_ACTION_ACK):]
+        with self._ctx_lock:
+            sctx = self._step_ctx.get(message_id) if message_id is not None else None
+        if (
+            self._acks is None or sctx is None or sctx.key != key
+            or key not in GUIDE_STEPS
+        ):
+            self._answer_callback(query_id, "ปุ่มนี้หมดอายุแล้ว")
+            return
+
+        user_id, name, _ = self._who(query)
+        position = (self._acks.cfg.action_ack_position or "").strip() or "ไม่ระบุตำแหน่ง"
+
+        is_new = self._acks.add_action_ack(ActionAck(
+            episode=sctx.episode, topic=key, topic_title=GUIDE_PAGES[key]["title"],
+            user_id=user_id, name=name, position=position,
+            ts=datetime.now(), device=sctx.device, reading=sctx.reading, title=sctx.title,
+        ))
+        self._answer_callback(
+            query_id,
+            "บันทึกการรับทราบผลดำเนินการแล้ว" if is_new else "คุณรับทราบผลดำเนินการนี้แล้ว",
+        )
+        if not is_new:
+            return
+
+        print(
+            f"Action acknowledged: {sctx.device.name} | {key} | {name} | {position}"
+        )
+        done = self._acks.steps(sctx.episode, key)
+        self._api("editMessageText", {
+            "chat_id": self._chat_id,
+            "message_id": message_id,
+            "text": self._checklist_text(sctx),
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+            "reply_markup": checklist_keyboard(key, done),
+        })
 
     def _handle_step_open(self, query_id: str, message_id: int | None, data: str) -> None:
         """Post the checklist of one guide (once per episode and guide)."""

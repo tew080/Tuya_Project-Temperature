@@ -55,7 +55,10 @@ class AckConfig:
     pin: bool = False                 # ACK_PIN: pin the event after the first acknowledgement
     unpin_on_end: bool = True         # ACK_UNPIN_ON_END: unpin when the event ends
     steps: bool = True                # STEP_ENABLED: "ดำเนินการแล้ว" checklist buttons per guide step
-    staff: dict[str, str] = field(default_factory=dict)   # Telegram user id -> position
+    staff: dict[str, str] = field(default_factory=dict)   # Telegram user id -> position (step buttons)
+    # Fixed position labels for the two acknowledgement buttons (independent of who presses)
+    ack_position: str = ""            # ACK_POSITION: position recorded for "รับทราบเหตุการณ์"
+    action_ack_position: str = ""     # ACTION_ACK_POSITION: position recorded for "รับทราบผลดำเนินการ"
 
 
 @dataclass(frozen=True)
@@ -373,6 +376,8 @@ def _load_ack() -> AckConfig:
         unpin_on_end=_flag("ACK_UNPIN_ON_END", base.unpin_on_end),
         steps=_flag("STEP_ENABLED", base.steps),
         staff=_load_staff(),
+        ack_position=(_env("ACK_POSITION") or "").strip(),
+        action_ack_position=(_env("ACTION_ACK_POSITION") or "").strip(),
     )
 
 

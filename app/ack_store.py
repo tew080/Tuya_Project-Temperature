@@ -51,6 +51,28 @@ class StepDone:
         )
 
 
+@dataclass(frozen=True)
+class ActionAck:
+    """One "รับทราบผลดำเนินการ" press on a checklist (per episode + guide)."""
+    episode: str
+    topic: str          # guide key: basic | power_short | power_long | fridge
+    topic_title: str
+    user_id: str
+    name: str
+    position: str
+    ts: datetime
+    device: Device
+    reading: Reading | None
+    title: str          # title of the alarm
+
+    @property
+    def detail(self) -> str:  # text written to the Events sheet (event "ACTION_ACKNOWLEDGED")
+        return (
+            f"{self.title} | {self.topic_title} | รับทราบผลดำเนินการโดย {self.name} | "
+            f"ตำแหน่ง: {self.position}"
+        )
+
+
 class AckStore:
     def __init__(self, cfg: AckConfig) -> None:
         self.cfg = cfg
@@ -60,6 +82,8 @@ class AckStore:
         self._to_log: list[Ack] = []
         self._steps: dict[tuple[str, str], dict[int, StepDone]] = {}   # (episode, topic) -> step -> who
         self._steps_to_log: list[StepDone] = []
+        self._action_acks: dict[tuple[str, str], list[ActionAck]] = {}  # (episode, topic) -> list
+        self._action_acks_to_log: list[ActionAck] = []
 
     def wants_button(self, episode: str | None, phase: str) -> bool:
         return self.cfg.enabled and bool(episode) and phase in ("start", "ongoing")
@@ -94,6 +118,8 @@ class AckStore:
             self._last_ack.pop(episode or "", None)
             for key in [k for k in self._steps if k[0] == (episode or "")]:
                 del self._steps[key]
+            for key in [k for k in self._action_acks if k[0] == (episode or "")]:
+                del self._action_acks[key]
 
     def drain(self) -> list[Ack]:
         """Acks not yet written to the data log (called from the main loop)."""
@@ -121,4 +147,27 @@ class AckStore:
         """Ticked steps not yet written to the data log (called from the main loop)."""
         with self._lock:
             items, self._steps_to_log = self._steps_to_log, []
+        return items
+
+    # ── action acknowledgement ("รับทราบผลดำเนินการ") ─────────────────────
+
+    def add_action_ack(self, ack: ActionAck) -> bool:
+        """True = first press by this person for this episode+guide."""
+        with self._lock:
+            key = (ack.episode, ack.topic)
+            acks = self._action_acks.setdefault(key, [])
+            if any(a.user_id == ack.user_id for a in acks):
+                return False
+            acks.append(ack)
+            self._action_acks_to_log.append(ack)
+            return True
+
+    def action_acks(self, episode: str | None, topic: str) -> list[ActionAck]:
+        with self._lock:
+            return list(self._action_acks.get((episode or "", topic), []))
+
+    def drain_action_acks(self) -> list[ActionAck]:
+        """Action acks not yet written to the data log (called from the main loop)."""
+        with self._lock:
+            items, self._action_acks_to_log = self._action_acks_to_log, []
         return items
