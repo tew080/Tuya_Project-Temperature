@@ -2,20 +2,15 @@
 
 Alerts for outages and temperature problems carry an inline keyboard:
   [✅ รับทราบเหตุการณ์]                    -> records who acknowledged (ACK_ENABLED=1)
-  [📋 ข้อควรปฏิบัติเบื้องต้น]              -> opens guide page in Telegram
-  [⚡ ข้อควรปฏิบัติกรณีไฟฟ้าดับ]            -> swaps the keyboard to:
-        [ไฟฟ้าดับไม่เกิน 1 ชั่วโมง]          -> opens guide page
-        [ไฟฟ้าดับเกิน 1 ชั่วโมง]             -> opens guide page
+  [📋 ข้อควรปฏิบัติ / บันทึกการดำเนินการ]  -> swaps the keyboard to the list of guides
+        (basic / power outage up to 1 h / power outage over 1 h / vaccine fridge broken):
+        STEP_ENABLED=1: picking one posts a checklist message (reply to the alert) with one
+          "ดำเนินการแล้ว" button per step and a link to the guide page. A press shows who
+          did it and logs a STEP_DONE event (Google Sheet "Ack").
+        STEP_ENABLED=0: every entry is a URL button that opens the guide page.
         [⬅ กลับ]
-  [🧊 ข้อควรปฏิบัติกรณีตู้เย็นเก็บวัคซีนเสีย] -> opens guide page
 
-  [📝 บันทึกการดำเนินการ]                  -> (STEP_ENABLED=1) swaps the keyboard to the list of guides;
-        picking one posts a checklist message (reply to the alert) with one
-        "ดำเนินการแล้ว" button per step. A press shows who did it and logs a STEP_DONE
-        event (Google Sheet "Action").
-
-Guide buttons are URL buttons (Telegram opens them in its in-app browser).
-The power-outage submenu, the checklist and the acknowledgement use callback buttons.
+The list of guides, the checklist and the acknowledgement use callback buttons.
 After an acknowledgement the names are listed under the message and, with ACK_PIN=1,
 the episode's first message is pinned until the episode ends.
 The Google Sheet link (SHEET_URL) is a clickable text line inside the message.
@@ -53,13 +48,12 @@ GUIDE_STORE = Path(__file__).resolve().parent.parent / "data" / "telegraph.json"
 CACHE_FILE = Path(__file__).resolve().parent.parent / "data" / "telegram_cache.json"
 CACHE_MAX_AGE = 72 * 3600       # seconds; same limit as the saved alarm state (state_store.py)
 
-CB_POWER = "g:power"
+CB_MENU = "g:menu"              # open the list of guides
 CB_BACK = "g:back"
 CB_ACK = "ack"                  # constant: the episode is looked up from the message id
-CB_STEPS = "s:menu"             # open the list of guides to tick off
 CB_STEP_OPEN = "s:t:"           # + guide key        -> post the checklist of that guide
 CB_STEP_DONE = "s:d:"           # + guide key + ":" + step number -> mark the step done
-STEPS_BUTTON = "📝 บันทึกการดำเนินการ"
+GUIDES_BUTTON = "📋 ข้อควรปฏิบัติ / บันทึกการดำเนินการ"
 ACK_BUTTON = "✅ รับทราบเหตุการณ์"
 MAX_TRACKED_MESSAGES = 200      # messages whose buttons stay usable
 
@@ -89,7 +83,7 @@ class _MsgCtx:
     text: str          # message body without the acknowledgement list
     guides: bool       # message carries the guide buttons
     ack: bool          # message carries the acknowledgement button
-    steps: bool = False  # message carries the "บันทึกการดำเนินการ" button
+    steps: bool = False  # guide list opens checklists (STEP_ENABLED) instead of page links
 
 
 @dataclass(frozen=True)
@@ -122,28 +116,24 @@ def _keyboard(*rows: list[dict | None]) -> dict:
     return {"inline_keyboard": [row for row in kept if row]}
 
 
-def main_keyboard(
-    urls: dict[str, str], ack: bool = False, guides: bool = True, steps: bool = False
-) -> dict:
-    rows: list[list[dict | None]] = [[_ack_button(ack)]]
-    if guides:
-        rows += [
-            [_url_button("📋 ข้อควรปฏิบัติเบื้องต้น", urls, "basic")],
-            [{"text": "⚡ ข้อควรปฏิบัติกรณีไฟฟ้าดับ", "callback_data": CB_POWER}],
-            [_url_button("🧊 ข้อควรปฏิบัติกรณีตู้เย็นเก็บวัคซีนเสีย", urls, "fridge")],
-            [{"text": STEPS_BUTTON, "callback_data": CB_STEPS} if steps else None],
-        ]
-    return _keyboard(*rows)
+def main_keyboard(ack: bool = False, guides: bool = True) -> dict:
+    return _keyboard(
+        [_ack_button(ack)],
+        [{"text": GUIDES_BUTTON, "callback_data": CB_MENU} if guides else None],
+    )
 
 
-def steps_menu_keyboard() -> dict:
-    """Pick the guide whose steps are to be ticked off."""
-    rows = [
-        [{"text": GUIDE_PAGES[key]["title"], "callback_data": CB_STEP_OPEN + key}]
-        for key in GUIDE_STEPS
-    ]
+def guides_keyboard(urls: dict[str, str], steps: bool) -> dict:
+    """The list of guides: a checklist button each (steps) or a link to the page."""
+    rows: list[list[dict | None]] = []
+    for key in GUIDE_STEPS:
+        title = GUIDE_PAGES[key]["title"]
+        if steps:
+            rows.append([{"text": title, "callback_data": CB_STEP_OPEN + key}])
+        else:
+            rows.append([_url_button(title, urls, key)])
     rows.append([{"text": "⬅ กลับ", "callback_data": CB_BACK}])
-    return {"inline_keyboard": rows}
+    return _keyboard(*rows)
 
 
 def checklist_keyboard(key: str, done: set[int] | dict[int, object]) -> dict:
@@ -154,15 +144,6 @@ def checklist_keyboard(key: str, done: set[int] | dict[int, object]) -> dict:
                  else f"☐ ข้อ {number} — ดำเนินการแล้ว")
         rows.append([{"text": label, "callback_data": f"{CB_STEP_DONE}{key}:{number}"}])
     return {"inline_keyboard": rows}
-
-
-def power_keyboard(urls: dict[str, str], ack: bool = False) -> dict:
-    return _keyboard(
-        [_ack_button(ack)],
-        [_url_button("ไฟฟ้าดับไม่เกิน 1 ชั่วโมง", urls, "power_short")],
-        [_url_button("ไฟฟ้าดับเกิน 1 ชั่วโมง", urls, "power_long")],
-        [{"text": "⬅ กลับ", "callback_data": CB_BACK}],
-    )
 
 
 def _esc(value: object) -> str:
@@ -436,7 +417,7 @@ class TelegramNotifier:
         if guides_on or ack_on:
             if guides_on:
                 self._refresh_guides()
-            payload["reply_markup"] = main_keyboard(self._guides.urls, ack_on, guides_on, steps_on)
+            payload["reply_markup"] = main_keyboard(ack_on, guides_on)
 
         anchor = None
         if episode and phase in ("ongoing", "end"):
@@ -621,14 +602,10 @@ class TelegramNotifier:
         self._answer_callback(query_id)
         ctx = self._recall(message_id)
         ack = bool(ctx and ctx.ack)
-        if data == CB_POWER:
-            self._set_keyboard(message_id, power_keyboard(self._guides.urls, ack))
+        if data == CB_MENU and ctx and ctx.guides:
+            self._set_keyboard(message_id, guides_keyboard(self._guides.urls, ctx.steps))
         elif data == CB_BACK:
-            self._set_keyboard(
-                message_id, main_keyboard(self._guides.urls, ack, True, bool(ctx and ctx.steps))
-            )
-        elif data == CB_STEPS and ctx and ctx.steps:
-            self._set_keyboard(message_id, steps_menu_keyboard())
+            self._set_keyboard(message_id, main_keyboard(ack, bool(ctx and ctx.guides)))
 
     def _handle_ack(self, query: dict, query_id: str, message_id: int | None) -> None:
         ctx = self._recall(message_id)
@@ -656,7 +633,7 @@ class TelegramNotifier:
                 "text": (ctx.text + self._ack_block(episode))[:MAX_MESSAGE_LENGTH],
                 "parse_mode": "HTML",
                 "disable_web_page_preview": True,
-                "reply_markup": main_keyboard(self._guides.urls, True, ctx.guides, ctx.steps),
+                "reply_markup": main_keyboard(True, ctx.guides),
             })
 
         # Outside the `is_new` block: a repeat press retries a pin that failed earlier.
@@ -668,9 +645,7 @@ class TelegramNotifier:
         user = query.get("from") or {}
         user_id = str(user.get("id", ""))
         name = " ".join(p for p in (user.get("first_name"), user.get("last_name")) if p)
-        name = name or str(user.get("username") or user_id)
-        if user.get("username"):
-            name += f" (@{user['username']})"
+        name = name or str(user.get("username") or user_id)   # account display name only, no @username
 
         position = self._acks.cfg.staff.get(user_id) if self._acks else None
         if position is None:
@@ -716,7 +691,7 @@ class TelegramNotifier:
             return
 
         self._set_keyboard(  # close the guide list either way
-            message_id, main_keyboard(self._guides.urls, ctx.ack, True, True)
+            message_id, main_keyboard(ctx.ack, True)
         )
         with self._ctx_lock:
             exists = any(
@@ -815,7 +790,7 @@ class TelegramNotifier:
         self._api("answerCallbackQuery", payload)
 
     def _set_keyboard(self, message_id: int | None, keyboard: dict) -> None:
-        """Swap the buttons under an alert (open or close the power-outage options)."""
+        """Swap the buttons under an alert (open or close the list of guides)."""
         if message_id is None:
             return
         self._api("editMessageReplyMarkup", {
