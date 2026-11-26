@@ -30,6 +30,8 @@ MAX_BATCHES_PER_FLUSH = 3  # per kind and cycle: a big backlog drains over sever
 SPOOL_PATH = Path(__file__).resolve().parent.parent / "data" / "spool.db"
 KEEP_SENT_DAYS = 400         # confirmed records older than this are purged from the spool
 PURGE_EVERY = 6 * 3600       # seconds between purge runs
+# Soft warning only (does not drop data): pending unsent rows above this are logged once per purge cycle.
+PENDING_WARN = 5000
 
 
 class _Spool:
@@ -135,6 +137,7 @@ class BufferedLogger(DataLogger):
         if backlog:
             print(f"Local spool: {backlog} unsent record(s) from a previous run will be sent")
         self._last_purge = time.monotonic()
+        self._pending_warned = False  # True while backlog stays above PENDING_WARN
         self._last_logged: dict[str, tuple[float, str]] = {}
         self._ready = False
         self._next_attempt = 0.0
@@ -193,8 +196,16 @@ class BufferedLogger(DataLogger):
     def flush(self) -> None:
         """Send pending records. Never raises."""
         self._maybe_purge()
-        if self._spool_pending() == 0:
+        pending = self._spool_pending()
+        if pending == 0:
             return
+        # Warn early (not only on the 6 h purge tick) while the backend is down.
+        if pending >= PENDING_WARN and not self._pending_warned:
+            self._pending_warned = True
+            print(
+                f"Local spool backlog high: {pending} unsent record(s) "
+                f"(logging backend may be down; data is kept, disk usage grows)"
+            )
         if time.monotonic() < self._next_attempt:
             return
         if not self._ensure_ready():
@@ -210,6 +221,9 @@ class BufferedLogger(DataLogger):
         if self._write_failing:
             self._write_failing = False
             print(f"{self.NAME} write recovered: buffered records sent")
+        if self._pending_warned and self._spool_pending() < PENDING_WARN:
+            self._pending_warned = False
+            print(f"Local spool backlog recovered: {self._spool_pending()} unsent record(s) left")
 
     # ── internals ─────────────────────────────────────────────────────────
     def _push(self, kind: str, record: dict) -> None:
@@ -233,6 +247,21 @@ class BufferedLogger(DataLogger):
             self._spool.purge()
         except sqlite3.Error as error:
             print(f"Local spool purge failed: {error}")
+        try:
+            pending = self._spool.pending()
+        except sqlite3.Error:
+            return
+        if pending >= PENDING_WARN:
+            if not self._pending_warned:
+                self._pending_warned = True
+                print(
+                    f"Local spool backlog high: {pending} unsent record(s) "
+                    f"(logging backend may be down; data is kept, disk usage grows)"
+                )
+        else:
+            if self._pending_warned:
+                self._pending_warned = False
+                print(f"Local spool backlog recovered: {pending} unsent record(s) left")
 
     def _flush_kind(self, kind: str) -> None:
         for _ in range(MAX_BATCHES_PER_FLUSH):

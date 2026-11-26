@@ -362,8 +362,20 @@ def _load_staff() -> dict[str, str]:
                 "TELEGRAM_STAFF must look like 123456789=ตำแหน่ง;987654321=ตำแหน่ง, "
                 f"got: {part!r}"
             )
+        if "|" in position:
+            raise ValueError(
+                f"TELEGRAM_STAFF position must not contain '|': {position!r}"
+            )
         staff[user_id] = position
     return staff
+
+
+def _load_fixed_position(key: str) -> str:
+    """Optional fixed position for an acknowledgement button. Must not contain '|'."""
+    value = (_env(key) or "").strip()
+    if "|" in value:
+        raise ValueError(f"{key} must not contain '|': {value!r}")
+    return value
 
 
 def _load_ack() -> AckConfig:
@@ -376,8 +388,8 @@ def _load_ack() -> AckConfig:
         unpin_on_end=_flag("ACK_UNPIN_ON_END", base.unpin_on_end),
         steps=_flag("STEP_ENABLED", base.steps),
         staff=_load_staff(),
-        ack_position=(_env("ACK_POSITION") or "").strip(),
-        action_ack_position=(_env("ACTION_ACK_POSITION") or "").strip(),
+        ack_position=_load_fixed_position("ACK_POSITION"),
+        action_ack_position=_load_fixed_position("ACTION_ACK_POSITION"),
     )
 
 

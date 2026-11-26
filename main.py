@@ -24,6 +24,12 @@ _STARTUP_MARKERS = (
     "recovered",
     "available again",
     "readable again",
+    # button audit trail (Telegram)
+    "acknowledged:",
+    "step done:",
+    "action acknowledged:",
+    "button press from unregistered",
+    "local spool backlog",
 )
 # Problem lines: any failure, degraded state or unexpected condition.
 _ERROR_MARKERS = (
