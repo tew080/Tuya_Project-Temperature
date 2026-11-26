@@ -5,7 +5,7 @@ Polls Tuya T307 temperature/humidity sensors through Tuya Cloud and pushes
 to a LINE group (Flex Messages) and/or a Telegram chat (same content and layout).
 Readings (date/time, location, values, status) are logged to Google Sheets through Apps Script, which also builds a daily `Report` of abnormal events, a `Summary` (day / week / month) and an `Ack` history of acknowledgements and completed guide steps.
 Every record is written to a local SQLite spool first, so nothing is lost while Google is unreachable.
-Telegram alerts carry inline buttons: a **✅ รับทราบเหตุการณ์** (acknowledge) button on alarm messages, and a **📋 ข้อควรปฏิบัติ / บันทึกการดำเนินการ** (guides) button for temperature problems and outages. It opens the list of precaution guides; each guide becomes a checklist with a **ดำเนินการแล้ว** (done) button per step that records who did what (the precaution pages themselves are hosted on Telegraph).
+Telegram alerts carry inline buttons: a **✅ รับทราบเหตุการณ์** (acknowledge event) button on alarm messages, and a **📋 ข้อควรปฏิบัติ / บันทึกการดำเนินการ** (guides) button for temperature problems and outages. It opens the list of precaution guides; each guide becomes a checklist with a **ดำเนินการแล้ว** (done) button per step and a **✅ รับทราบผลดำเนินการ** (acknowledge action results) button at the bottom. Step ticks and both acknowledgements are logged to the `Ack` sheet (precaution pages are hosted on Telegraph).
 Supports up to 10 devices, each with independent alert state and optional per-device limits.
 
 🇹🇭 Thai version: [README.th.md](README.th.md)
@@ -101,7 +101,7 @@ On Windows you can also run it in the background with `StartMonitor.bat` / `Stop
 
 Rotating file (10 MB x 5 files). It deliberately keeps only important lines:
 
-- **Kept**: startup / connection success (`Connected successfully!`, `Multi-device monitoring started`, `Alarm state restored …`, `Google Sheets connected`, `Apps Script connected`), recoveries (`… recovered`, `… readable again`, `… available again`, `Heartbeat recovered`, `Tuya reconnected successfully!`), all warnings, and any line that reports a problem (error, failed, unavailable, unable, invalid, incomplete, missing, not found, timeout, `No devices readable`, `retry in`, `dropping`, `spool`, `Another monitor instance`, …).
+- **Kept**: startup / connection success (`Connected successfully!`, `Multi-device monitoring started`, `Alarm state restored …`, `Google Sheets connected`, `Apps Script connected`), recoveries (`… recovered`, `… readable again`, `… available again`, `Heartbeat recovered`, `Tuya reconnected successfully!`), button audit lines (`Acknowledged:`, `Step done:`, `Action acknowledged:`, unregistered user presses, spool backlog warnings), all warnings, and any line that reports a problem (error, failed, unavailable, unable, invalid, incomplete, missing, not found, timeout, `No devices readable`, `retry in`, `dropping`, `spool`, `Another monitor instance`, …).
 - **Not written**: routine reading lines, alert / `[RECOVERED]` / `STATUS REPORT` push confirmations (`… notification sent: …`), and offline-confirmation lines.
 - **Exit codes** (visible when started from a terminal): `1` = configuration error, `2` = another instance is already running.
 
@@ -200,8 +200,10 @@ The ping (HTTP GET, any status below 400 counts as success) is sent only after a
 | `ACK_RESUME_AFTER` | `1800` | Seconds without a new press before reminders resume (integer > 0) |
 | `ACK_PIN` | `0` | `1` = pin the episode's first message after the first acknowledgement (bot needs the *Pin messages* admin right) |
 | `ACK_UNPIN_ON_END` | `1` | `1` = unpin the message when the episode ends |
-| `STEP_ENABLED` | `1` | `1` = choosing a guide posts a **checklist** with a **ดำเนินการแล้ว** button per step; `0` = the guide list only opens the Telegraph pages (links) |
-| `TELEGRAM_STAFF` | – | `TelegramUserID=position` pairs separated by `;`, e.g. `123456789=พยาบาลวิชาชีพ;987654321=เภสัชกร`. User IDs are digits only. Used for both the acknowledgement and the step buttons |
+| `STEP_ENABLED` | `1` | `1` = choosing a guide posts a **checklist** with a **ดำเนินการแล้ว** button per step and **✅ รับทราบผลดำเนินการ** at the bottom; `0` = the guide list only opens the Telegraph pages (links) |
+| `ACK_POSITION` | – | Fixed position label recorded when someone presses **✅ รับทราบเหตุการณ์** (independent of who presses). Empty → `ไม่ระบุตำแหน่ง`. Must not contain `\|` |
+| `ACTION_ACK_POSITION` | – | Fixed position label for **✅ รับทราบผลดำเนินการ** on a checklist. Empty → `ไม่ระบุตำแหน่ง`. Must not contain `\|` |
+| `TELEGRAM_STAFF` | – | `TelegramUserID=position` pairs separated by `;`, e.g. `123456789=พยาบาลวิชาชีพ;987654321=เภสัชกร`. User IDs are digits only. Used **only** for the per-step **ดำเนินการแล้ว** buttons (not for the two acknowledgement buttons). Position must not contain `\|` |
 
 The flags accept only `0` or `1`. `STEP_ENABLED` works independently of `ACK_ENABLED`. Example:
 
@@ -212,6 +214,8 @@ ACK_RESUME_AFTER=1800
 ACK_PIN=0
 ACK_UNPIN_ON_END=1
 STEP_ENABLED=1
+ACK_POSITION=พยาบาลวิชาชีพ
+ACTION_ACK_POSITION=เภสัชกร
 TELEGRAM_STAFF=123456789=พยาบาลวิชาชีพ;987654321=เภสัชกร
 ```
 
@@ -394,12 +398,13 @@ With `STEP_ENABLED=1`, choosing a guide from the list:
 - creates **one checklist per alarm and guide**: choosing the same guide again only points to the existing one (`มีรายการนี้อยู่แล้ว …`).
 - writes every tick to the Events log as `STEP_DONE`, with the detail `<alarm title> | <guide title> | ข้อ <n>: <step text> | ทำโดย <name> | ตำแหน่ง: <position>`. With Option A it becomes a `📝 ดำเนินการ` row in the `Ack` sheet; with Option B it is a row in `Events`. Ticking a step does not change `ACK_SUPPRESS_REPEAT`.
 - removes the buttons of the checklist when the alarm ends (`[RECOVERED]`). The checklist state is kept in memory only: after a restart its buttons answer `ปุ่มนี้หมดอายุแล้ว` (expired).
+- **✅ รับทราบผลดำเนินการ** at the bottom of every checklist: each person may press once per guide; the name comes from Telegram, the position is the fixed `ACTION_ACK_POSITION` from `.env`. The checklist message is updated with the list of who acknowledged the action results. Logged as `ACTION_ACKNOWLEDGED` (Option A: type `✅ รับทราบผลดำเนินการ` in the `Ack` sheet, with the guide title in the guide column). Does not affect `ACK_SUPPRESS_REPEAT` or the Report sheet acknowledgement column.
 
 ### Acknowledgement button (Telegram)
 
 Alarm messages — new alarms and `[ONGOING]` reminders for temperature low/high, humidity, an offline sensor and *cannot read device* — carry a **✅ รับทราบเหตุการณ์** button (controlled by `ACK_ENABLED`). Each person presses it once to confirm they have seen the alarm:
 
-- The message is edited to list who acknowledged, e.g. `✅ รับทราบเหตุการณ์แล้ว` followed by `1. Name — position (14:25)`. The name is the person's Telegram display name (first + last name, no `@username`). The list also appears in later `[ONGOING]` reminders. The position comes from `TELEGRAM_STAFF`. Users not listed there are recorded as `ไม่ระบุตำแหน่ง` and their Telegram user ID is printed to the console (`Button press from unregistered user: … id=…`, visible when the program runs in a terminal).
+- The message is edited to list who acknowledged, e.g. `✅ รับทราบเหตุการณ์แล้ว` followed by `1. Name — position (14:25)`. The name is the person's Telegram display name (first + last name, no `@username`). The list also appears in later `[ONGOING]` reminders. The **position is fixed** from `ACK_POSITION` in `.env` (same for every press of this button); if unset, `ไม่ระบุตำแหน่ง` is used. (Per-user positions from `TELEGRAM_STAFF` apply only to the step **ดำเนินการแล้ว** buttons.)
 - Each person counts once. Pressing again only shows that the alarm is already acknowledged, and any press restarts the quiet period of `ACK_SUPPRESS_REPEAT`.
 - With `ACK_SUPPRESS_REPEAT=1`, `[ONGOING]` reminders are silenced on **all** channels, LINE included, until `ACK_RESUME_AFTER` seconds pass after the last press. New alarms, `[RECOVERED]` messages and status reports are never silenced.
 - With `ACK_PIN=1` the first message of the episode is pinned after the first acknowledgement; with `ACK_UNPIN_ON_END=1` it is unpinned when the episode ends. The bot must be an admin with the *Pin messages* right. The pinned message ID is kept in `data/telegram_cache.json`, so the unpin still works after a restart.
@@ -438,6 +443,8 @@ Alarm messages — new alarms and `[ONGOING]` reminders for temperature low/high
 | `POLL_INTERVAL` / `ALERT_REPEAT_INTERVAL` / … `must be an integer` / `greater than 0` | Use whole numbers greater than 0 (or ≥ 0 for `OFFLINE_ALERT_AFTER`) |
 | `REPORT_TIMES must be HH:MM …` / `REPORT_CATCHUP must be at least POLL_INTERVAL` / `REPORT_ALL must be 0 or 1` | `REPORT_TIMES`: `HH:MM` values separated by commas; `REPORT_CATCHUP` ≥ `POLL_INTERVAL`; `REPORT_ALL`: 0 or 1 |
 | `ACK_… / STEP_ENABLED / SHEET_LINK_ALL must be 0 or 1` / `ACK_RESUME_AFTER must be greater than 0` / `TELEGRAM_STAFF must look like …` | Flags take `0` or `1`; `ACK_RESUME_AFTER` a whole number > 0; `TELEGRAM_STAFF` as `TelegramUserID=position;…` |
+| `ACK_POSITION` / `ACTION_ACK_POSITION` / staff position `must not contain '|'` | Position labels must not include the pipe character (it separates fields in the Ack log detail) |
+| `Local spool backlog high: N unsent record(s)` | Logging backend unreachable for a long time; data is kept in `data/spool.db` — check Apps Script / Sheets and disk space |
 | `HEARTBEAT_URL must start with https://` | Use a full URL starting with `https://` (or `http://`) |
 | `SHEET_URL must start with https://` | LINE accepts only https links; use the full sheet URL |
 | `Tuya API Error` | Access ID/Secret, endpoint region, device linked to the cloud project |
