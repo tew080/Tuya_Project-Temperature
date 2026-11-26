@@ -2,7 +2,7 @@
  * Tuya T307 Monitor — pharmacy storage temperature logger
  * Sheets: Readings_YYYY-MM-DD (raw, current month) | YYYY-MM (raw archive of an old month)
  *         | Report (today's alerts) | Summary (day / week / month in one sheet)
- *         | Ack (every Telegram button press, one row each: "รับทราบเหตุการณ์" and "ดำเนินการแล้ว" per guide step, current month)
+ *         | Ack (every Telegram button press, one row each: "รับทราบเหตุการณ์", "ดำเนินการแล้ว" per guide step, and "รับทราบผลดำเนินการ", current month)
  *         | Ack_YYYY-MM (Ack archive of an old month)
  *         | Index (table of contents with links; tabs are also coloured and ordered automatically)
  * Status vocabulary (same as the Python system):
@@ -10,8 +10,9 @@
  *   Report   : TEMP LOW | TEMP HIGH | HUMIDITY HIGH | OFFLINE |
  *              TEMP RECOVERED | HUMIDITY RECOVERED | ONLINE
  * Report is derived from Readings only (Readings log every state change).
- * Events batches: only "ACKNOWLEDGED" rows (Ack sheet + Report column F) and "STEP_DONE" rows
- * (Ack sheet only) are used; other events duplicate Readings and are ignored.
+ * Events batches: only "ACKNOWLEDGED" rows (Ack sheet + Report column F), "STEP_DONE" rows
+ * (Ack sheet only) and "ACTION_ACKNOWLEDGED" rows (Ack sheet only) are used; other events
+ * duplicate Readings and are ignored.
  * Limits/intervals shown in the explanation blocks are sent by the Python system in "setup".
  *
  * Summary (rolling, current month; weeks = Monday..Sunday, clipped to the month)
@@ -94,9 +95,11 @@ const ACK_SHEET = "Ack";
 const LEGACY_ACK_SHEET = "Acknowledgements";          // old name: renamed to ACK_SHEET automatically
 const ACK_ARCHIVE_PREFIX = ACK_SHEET + "_";
 const ACK_ARCHIVE_RE = /^Ack_(\d{4}-\d{2})$/;
-// One row = one button press of one person. Column E tells which button; F and G are used by "ดำเนินการ" rows only.
+// One row = one button press of one person. Column E tells which button;
+// F (ข้อควรปฏิบัติ) is used by "ดำเนินการ" and "รับทราบผลดำเนินการ"; G is used by "ดำเนินการ" only.
 const TYPE_ACK = "✅ รับทราบ";
 const TYPE_STEP = "📝 ดำเนินการ";
+const TYPE_ACTION_ACK = "✅ รับทราบผลดำเนินการ";
 const ACK_HEADER = ["วัน-เวลา", "ชื่ออุปกรณ์", "รหัสอุปกรณ์", "เหตุการณ์", "ประเภท",
                     "ข้อควรปฏิบัติ", "ขั้นตอนที่ดำเนินการ", "ผู้ดำเนินการ", "ตำแหน่ง", "อุณหภูมิ (°C)", "ความชื้น (%)"];
 const ACK_FORMATS = [TS_FORMAT, "@", "@", "@", "@", "@", "@", "@", "@", "0.0", "0.0"];
@@ -240,13 +243,13 @@ function ackNotes_() {
   return [
     "คำอธิบาย: ประวัติการกดปุ่มใน Telegram ทั้งหมดอยู่ที่ชีตนี้ (ตั้ง ACK_ENABLED=1 และ STEP_ENABLED=1 ในระบบหลัก)(Acknowledgement)",
     "• 1 แถว = การกด 1 ครั้งของ 1 คน เรียงตามเวลา อ่านจากบนลงล่างจะเห็นลำดับว่าใครทำอะไรต่อจากใคร",
-    "• ประเภท  " + TYPE_ACK + " = กดปุ่ม รับทราบเหตุการณ์   |   " + TYPE_STEP + " = กดปุ่ม ดำเนินการแล้ว ของแต่ละข้อ",
-    "• ข้อควรปฏิบัติ / ขั้นตอนที่ดำเนินการ ใช้เฉพาะแถว " + TYPE_STEP + " (แถว " + TYPE_ACK + " เว้นว่าง)",
+    "• ประเภท  " + TYPE_ACK + " = กดปุ่ม รับทราบเหตุการณ์   |   " + TYPE_STEP + " = กดปุ่ม ดำเนินการแล้ว ของแต่ละข้อ   |   " + TYPE_ACTION_ACK + " = กดปุ่ม รับทราบผลดำเนินการ",
+    "• ข้อควรปฏิบัติ ใช้กับแถว " + TYPE_STEP + " และ " + TYPE_ACTION_ACK + "  |  ขั้นตอนที่ดำเนินการ ใช้เฉพาะแถว " + TYPE_STEP + " (แถว " + TYPE_ACK + " เว้นว่างทั้งคู่)",
     "• ดูเฉพาะแบบใดแบบหนึ่ง: ใช้ตัวกรองที่คอลัมน์ ประเภท (ข้อมูล > สร้างตัวกรอง)",
-    "• ไม่มีแถวซ้ำ: รับทราบซ้ำไม่บันทึกซ้ำ และข้อที่มีคนกดแล้ว คนอื่นกดซ้ำไม่ได้",
+    "• ไม่มีแถวซ้ำ: รับทราบซ้ำไม่บันทึกซ้ำ ข้อที่มีคนกดแล้วคนอื่นกดซ้ำไม่ได้ และรับทราบผลดำเนินการซ้ำโดยคนเดิมไม่ได้",
     "• วัน-เวลา = เวลาที่ระบบหลักบันทึก อาจช้ากว่าเวลากดจริงได้ไม่เกิน 1 รอบการอ่านเซ็นเซอร์",
-    "• ผู้ดำเนินการ = ชื่อบัญชี Telegram | ตำแหน่ง = จับคู่จาก TELEGRAM_STAFF ใน .env",
-    "   ถ้ายังไม่ลงทะเบียน จะแสดง ไม่ระบุตำแหน่ง",
+    "• ผู้ดำเนินการ = ชื่อบัญชี Telegram | ตำแหน่ง = ปุ่มรับทราบเหตุการณ์ใช้ ACK_POSITION, ปุ่มรับทราบผลดำเนินการใช้ ACTION_ACK_POSITION, ปุ่มดำเนินการแล้วใช้ TELEGRAM_STAFF ใน .env",
+    "   ถ้ายังไม่ตั้งค่า / ไม่ลงทะเบียน จะแสดง ไม่ระบุตำแหน่ง",
     "• รายชื่อคนที่กดรับทราบถูกต่อท้ายแถวเหตุการณ์ในชีต Report ของวันนี้ด้วย (คอลัมน์ ผู้รับทราบ)",
     "• ชีตนี้เก็บเฉพาะเดือนปัจจุบัน เมื่อขึ้นเดือนใหม่ แถวของเดือนเก่าจะถูกย้ายไปชีต " + ACK_ARCHIVE_PREFIX + "ปี-เดือน (เช่น " + ACK_ARCHIVE_PREFIX + "2026-10)",
     "• ชีต " + ACK_ARCHIVE_PREFIX + "ปี-เดือน เก็บย้อนหลัง " + keepText_() + " เก่ากว่านั้นจะถูกลบอัตโนมัติ"
@@ -337,7 +340,7 @@ function append_(req) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   let written;
   if (req.sheet === READINGS_PREFIX) written = appendReadings_(ss, req.rows, batchId);
-  else if (req.sheet === "Events") written = appendAcks_(ss, req.rows); // ACKNOWLEDGED + STEP_DONE rows are used
+  else if (req.sheet === "Events") written = appendAcks_(ss, req.rows); // ACKNOWLEDGED + STEP_DONE + ACTION_ACKNOWLEDGED
   else throw new Error("Unknown sheet");
 
   if (cacheKey) cache.put(cacheKey, "1", DEDUP_TTL);
@@ -623,10 +626,12 @@ function migrateAckSheetName_(ss) {
   if (legacy && !ss.getSheetByName(ACK_SHEET)) legacy.setName(ACK_SHEET);
 }
 
-/** Events row: [ts, location, device_id, event, temp, hum, detail]. Events "ACKNOWLEDGED" and "STEP_DONE" both
- *  become ONE row each in the Ack sheet (column E tells which); other events are ignored.
- *  ACKNOWLEDGED detail = "<title> | รับทราบโดย <n> | ตำแหน่ง: <position>"
- *  STEP_DONE detail    = "<title> | <guide title> | ข้อ <n>: <step text> | ทำโดย <name> | ตำแหน่ง: <position>"
+/** Events row: [ts, location, device_id, event, temp, hum, detail]. Events "ACKNOWLEDGED",
+ *  "STEP_DONE" and "ACTION_ACKNOWLEDGED" each become ONE row in the Ack sheet (column E tells which);
+ *  other events are ignored.
+ *  ACKNOWLEDGED detail        = "<title> | รับทราบโดย <n> | ตำแหน่ง: <position>"
+ *  STEP_DONE detail           = "<title> | <guide title> | ข้อ <n>: <step text> | ทำโดย <name> | ตำแหน่ง: <position>"
+ *  ACTION_ACKNOWLEDGED detail = "<title> | <guide title> | รับทราบผลดำเนินการโดย <name> | ตำแหน่ง: <position>"
  *  Bad rows are skipped, never thrown: a throw would make the client retry the same Events batch forever. */
 function appendAcks_(ss, rows) {
   migrateAckLayout_(ss);   // old 8-column Ack / separate Action sheets -> this layout (no-op once done)
@@ -635,7 +640,7 @@ function appendAcks_(ss, rows) {
   rows.forEach(function (row) {
     if (!Array.isArray(row) || row.length < 7) return;
     const kind = str_(row[3]).toUpperCase();
-    if (kind !== "ACKNOWLEDGED" && kind !== "STEP_DONE") return;
+    if (kind !== "ACKNOWLEDGED" && kind !== "STEP_DONE" && kind !== "ACTION_ACKNOWLEDGED") return;
     const ts = new Date(row[0]);
     if (isNaN(ts.getTime())) { console.error(kind + " skipped: invalid timestamp"); return; }
     const device = str_(row[1]), deviceId = str_(row[2]), temp = num_(row[4]), hum = num_(row[5]);
@@ -644,9 +649,13 @@ function appendAcks_(ss, rows) {
       acks.push({ ts: ts, device: device, deviceId: deviceId, title: p.title,
                   name: p.name, position: p.position, temp: temp, hum: hum });
       out.push([ts, device, deviceId, p.title, TYPE_ACK, "", "", p.name, p.position, temp, hum]);
-    } else {
+    } else if (kind === "STEP_DONE") {
       const p = parseStep_(row[6]);
       out.push([ts, device, deviceId, p.title, TYPE_STEP, p.topic, stepText_(p.number, p.text),
+                p.name, p.position, temp, hum]);
+    } else {
+      const p = parseActionAck_(row[6]);
+      out.push([ts, device, deviceId, p.title, TYPE_ACTION_ACK, p.topic, "",
                 p.name, p.position, temp, hum]);
     }
   });
@@ -685,6 +694,15 @@ function parseStep_(detail) {
     ? { title: m[1].trim(), topic: m[2].trim(), number: Number(m[3]), text: m[4].trim(),
         name: m[5].trim(), position: m[6].trim() }
     : { title: s, topic: "", number: "", text: "", name: "", position: "" };
+}
+
+/** ACTION_ACKNOWLEDGED detail = "<title> | <guide title> | รับทราบผลดำเนินการโดย <name> | ตำแหน่ง: <position>" */
+function parseActionAck_(detail) {
+  const s = str_(detail);
+  const m = /^(.*) \| (.*) \| รับทราบผลดำเนินการโดย (.*) \| ตำแหน่ง: (.*)$/.exec(s);
+  return m
+    ? { title: m[1].trim(), topic: m[2].trim(), name: m[3].trim(), position: m[4].trim() }
+    : { title: s, topic: "", name: "", position: "" };
 }
 
 function stepText_(number, text) { return number === "" ? text : "ข้อ " + number + ": " + text; }
@@ -1395,7 +1413,7 @@ function classifySheet_(name) {
   if (name === INDEX_SHEET) return { rank: 0, group: "สารบัญ", desc: "", color: TAB_COLORS.index };
   if (name === SUMMARY_SHEET) return { rank: 1, group: "หลัก", desc: "สรุปรายวัน / รายสัปดาห์ / รายเดือน", color: TAB_COLORS.summary };
   if (name === REPORT_SHEET) return { rank: 2, group: "หลัก", desc: "เหตุการณ์ผิดปกติของวันนี้", color: TAB_COLORS.report };
-  if (name === ACK_SHEET) return { rank: 3, group: "หลัก", desc: "ประวัติรับทราบและดำเนินการตามขั้นตอน เดือนปัจจุบัน", color: TAB_COLORS.ack };
+  if (name === ACK_SHEET) return { rank: 3, group: "หลัก", desc: "ประวัติรับทราบ / ดำเนินการ / รับทราบผลดำเนินการ เดือนปัจจุบัน", color: TAB_COLORS.ack };
   const day = /^Readings_(\d{4}-\d{2}-\d{2})$/.exec(name);
   if (day) return { rank: 4, group: "ค่าที่อ่านได้รายวัน (เดือนนี้)", desc: "ข้อมูลดิบวันที่ " + day[1], color: TAB_COLORS.day };
   if (/^\d{4}-\d{2}$/.test(name)) return { rank: 5, group: "ข้อมูลดิบเดือนเก่า", desc: "ข้อมูลดิบทั้งเดือน " + name, color: TAB_COLORS.archive };
