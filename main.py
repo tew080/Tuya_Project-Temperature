@@ -90,7 +90,7 @@ class _LogStream:
 
 
 def _setup_logging() -> None:
-    """Route all print() / stderr → rotating log file (10 MB × 5 files = 50 MB max).
+    """Route all print() / stderr → rotating log file (1 MB × 5 files = 5 MB max).
 
     pythonw.exe has no console: without this every print() disappears.
     When a real terminal IS attached (interactive dev run), output goes to both
@@ -105,7 +105,7 @@ def _setup_logging() -> None:
 
     file_handler = logging.handlers.RotatingFileHandler(
         str(LOG_DIR / "monitor.log"),
-        maxBytes=10 * 1024 * 1024,  # 10 MB per file
+        maxBytes=1 * 1024 * 1024,  # 1 MB per file
         backupCount=5,
         encoding="utf-8",
     )
