@@ -10,9 +10,10 @@
  *   Report   : TEMP LOW | TEMP HIGH | HUMIDITY HIGH | OFFLINE |
  *              TEMP RECOVERED | HUMIDITY RECOVERED | ONLINE
  * Report is derived from Readings only (Readings log every state change).
- * Events batches: only "ACKNOWLEDGED" rows (Ack sheet + Report column F), "STEP_DONE" rows
- * (Ack sheet only) and "ACTION_ACKNOWLEDGED" rows (Ack sheet only) are used; other events
- * duplicate Readings and are ignored.
+ * Events batches: only "ACKNOWLEDGED" rows (Ack sheet + Report column F), "ACTION_ACKNOWLEDGED" rows
+ * (Ack sheet + Report column G) and "STEP_DONE" rows (Ack sheet only) are used; other events
+ * duplicate Readings and are ignored. Report and Ack use the same status words (TEMP HIGH ...).
+ * Ack has two "name – position" columns (J: event acknowledger, K: action-result acknowledger).
  * Limits/intervals shown in the explanation blocks are sent by the Python system in "setup".
  *
  * Summary (rolling, current month; weeks = Monday..Sunday, clipped to the month)
@@ -85,9 +86,12 @@ const KNOWN_READING = ["OK", "TEMP LOW", "TEMP HIGH", "HUMIDITY HIGH", "OFFLINE"
 const READINGS_HEADER = ["วัน-เวลา", "ชื่ออุปกรณ์", "รหัสอุปกรณ์", "อุณหภูมิ (°C)", "ความชื้น (%)", "สถานะ"];
 const READINGS_FORMATS = [TS_FORMAT, "@", "@", "0.0", "0.0", "@"];
 
-const REPORT_HEADER = ["วัน-เวลา", "ชื่ออุปกรณ์", "อุณหภูมิ (°C)", "ความชื้น (%)", "สถานะ", "ผู้รับทราบ (ชื่อ – ตำแหน่ง)"];
-const REPORT_FORMATS = [TS_FORMAT, "@", "0.0", "0.0", "@", "@"];
-const REPORT_ACK_COL = 6;      // column of the acknowledgement list in Report
+const REPORT_HEADER = ["วัน-เวลา", "ชื่ออุปกรณ์", "อุณหภูมิ (°C)", "ความชื้น (%)", "สถานะ",
+                       "ผู้รับทราบเหตุการณ์ (ชื่อ – ตำแหน่ง)", "ผู้รับทราบผลดำเนินการ (ชื่อ – ตำแหน่ง)"];
+const REPORT_FORMATS = [TS_FORMAT, "@", "0.0", "0.0", "@", "@", "@"];
+const REPORT_ACK_COL = 6;      // ผู้รับทราบเหตุการณ์ (ปุ่ม รับทราบเหตุการณ์)
+const REPORT_ACT_COL = 7;      // ผู้รับทราบผลดำเนินการ (ปุ่ม รับทราบผลดำเนินการ)
+const REPORT_PEOPLE_COLS = 2;  // F:G
 const ACK_FONT = "#137333";
 
 // Acknowledgements: current month in "Ack", finished months in "Ack_YYYY-MM"
@@ -97,13 +101,20 @@ const ACK_ARCHIVE_PREFIX = ACK_SHEET + "_";
 const ACK_ARCHIVE_RE = /^Ack_(\d{4}-\d{2})$/;
 // One row = one button press of one person. Column E tells which button;
 // F (ข้อควรปฏิบัติ) is used by "ดำเนินการ" and "รับทราบผลดำเนินการ"; G is used by "ดำเนินการ" only.
+// I (ผู้รับทราบเหตุการณ์) / J (ผู้รับทราบผลดำเนินการ) hold "ชื่อ – ตำแหน่ง" for the matching button.
 const TYPE_ACK = "✅ รับทราบ";
 const TYPE_STEP = "📝 ดำเนินการ";
 const TYPE_ACTION_ACK = "✅ รับทราบผลดำเนินการ";
 const ACK_HEADER = ["วัน-เวลา", "ชื่ออุปกรณ์", "รหัสอุปกรณ์", "เหตุการณ์", "ประเภท",
-                    "ข้อควรปฏิบัติ", "ขั้นตอนที่ดำเนินการ", "ผู้ดำเนินการ", "ตำแหน่ง", "อุณหภูมิ (°C)", "ความชื้น (%)"];
-const ACK_FORMATS = [TS_FORMAT, "@", "@", "@", "@", "@", "@", "@", "@", "0.0", "0.0"];
-const ACK_WIDTHS = [150, 200, 180, 240, 120, 230, 400, 200, 160, 110, 100];
+                    "ข้อควรปฏิบัติ", "ขั้นตอนที่ดำเนินการ", "อุณหภูมิ (°C)", "ความชื้น (%)",
+                    "ผู้รับทราบเหตุการณ์ (ชื่อ – ตำแหน่ง)", "ผู้รับทราบผลดำเนินการ (ชื่อ – ตำแหน่ง)"];
+const ACK_FORMATS = [TS_FORMAT, "@", "@", "@", "@", "@", "@", "0.0", "0.0", "@", "@"];
+const ACK_WIDTHS = [150, 200, 180, 240, 120, 230, 400, 110, 100, 280, 280];
+// Older Ack layouts that had the column "ผู้ดำเนินการ" (column H) are migrated automatically (migrateAckColumns_)
+const OLD_ACK_PERSON_HEADER = "ผู้ดำเนินการ";
+const OLD_ACK_EVENT_PERSON_HEADER = "ผู้รับทราบเหตุการณ์ (ชื่อ – ตำแหน่ง)";   // present in the 13-column layout
+// Ack layout with a separate "ตำแหน่ง" column (column H): removed automatically by migrateAckDropPosition_
+const OLD_ACK_POSITION_HEADER = "ตำแหน่ง";
 // Layouts that were replaced (migrated automatically by migrateAckLayout_)
 const OLD_ACK_COL_E = "ผู้รับทราบ";                          // old 8-column Ack: [time, device, id, event, name, position, temp, hum]
 const OLD_ACTION_RE = /^Action(?:_(\d{4}-\d{2}))?$/;
@@ -225,7 +236,9 @@ function reportNotes_() {
     "• แสดงเฉพาะของวันนี้ ล้างอัตโนมัติเมื่อขึ้นวันใหม่ (เมื่อมีข้อมูลเข้า หรือเมื่อตัวตั้งเวลารายชั่วโมงทำงาน)",
     "• ย้อนหลังดูที่ชีต Readings_ ของแต่ละวัน (เดือนเก่าดูที่ชีต ปี-เดือน)",
     "• OFFLINE / ONLINE ระบบหลักไม่ส่งแจ้งเตือน LINE/Telegram ดูได้ที่ชีตนี้เท่านั้น",
-    "• คอลัมน์ ผู้รับทราบ = ชื่อ – ตำแหน่ง (เวลา) ของคนที่กดปุ่ม รับทราบเหตุการณ์ ใน Telegram ประวัติถาวรอยู่ที่ชีต " + ACK_SHEET,
+    "• คอลัมน์ ผู้รับทราบเหตุการณ์ = ชื่อ – ตำแหน่ง (เวลา) ของคนที่กดปุ่ม รับทราบเหตุการณ์ ใน Telegram",
+    "• คอลัมน์ ผู้รับทราบผลดำเนินการ = ชื่อ – ตำแหน่ง (เวลา) ของคนที่กดปุ่ม รับทราบผลดำเนินการ ใน Telegram",
+    "• ประวัติถาวรของทุกปุ่ม (รวมปุ่ม ดำเนินการแล้ว ของแต่ละข้อ) อยู่ที่ชีต " + ACK_SHEET,
     ""
   ].concat(limitsLines_(), [
     "",
@@ -248,9 +261,11 @@ function ackNotes_() {
     "• ดูเฉพาะแบบใดแบบหนึ่ง: ใช้ตัวกรองที่คอลัมน์ ประเภท (ข้อมูล > สร้างตัวกรอง)",
     "• ไม่มีแถวซ้ำ: รับทราบซ้ำไม่บันทึกซ้ำ ข้อที่มีคนกดแล้วคนอื่นกดซ้ำไม่ได้ และรับทราบผลดำเนินการซ้ำโดยคนเดิมไม่ได้",
     "• วัน-เวลา = เวลาที่ระบบหลักบันทึก อาจช้ากว่าเวลากดจริงได้ไม่เกิน 1 รอบการอ่านเซ็นเซอร์",
-    "• ผู้ดำเนินการ = ชื่อบัญชี Telegram | ตำแหน่ง = ปุ่มรับทราบเหตุการณ์ใช้ ACK_POSITION, ปุ่มรับทราบผลดำเนินการใช้ ACTION_ACK_POSITION, ปุ่มดำเนินการแล้วใช้ TELEGRAM_STAFF ใน .env",
-    "   ถ้ายังไม่ตั้งค่า / ไม่ลงทะเบียน จะแสดง ไม่ระบุตำแหน่ง",
-    "• รายชื่อคนที่กดรับทราบถูกต่อท้ายแถวเหตุการณ์ในชีต Report ของวันนี้ด้วย (คอลัมน์ ผู้รับทราบ)",
+    "• ชื่อ = ชื่อบัญชี Telegram | ตำแหน่ง (ต่อท้ายชื่อในคอลัมน์ ผู้รับทราบ) ตั้งด้วย ACK_POSITION (รับทราบเหตุการณ์) และ ACTION_ACK_POSITION (รับทราบผลดำเนินการ) ใน .env ถ้าไม่ได้ตั้งค่าจะแสดงเฉพาะชื่อ",
+    "• แถว " + TYPE_STEP + " ไม่มีชื่อและตำแหน่งของผู้กด (มีเฉพาะข้อความขั้นตอน)",
+    "• เหตุการณ์ = ใช้คำสถานะเดียวกับชีต Report (TEMP HIGH / TEMP LOW / HUMIDITY HIGH / OFFLINE ...) ตามด้วยเวลาที่เหตุการณ์เริ่ม เช่น TEMP HIGH (เริ่ม 14:41:14)",
+    "• ผู้รับทราบเหตุการณ์ (ชื่อ – ตำแหน่ง) = ใช้กับแถว " + TYPE_ACK + " | ผู้รับทราบผลดำเนินการ (ชื่อ – ตำแหน่ง) = ใช้กับแถว " + TYPE_ACTION_ACK + " (แถวประเภทอื่นเว้นว่าง) รูปแบบเดียวกับชีต Report",
+    "• การกดรับทราบเหตุการณ์ และรับทราบผลดำเนินการ ถูกต่อท้ายแถวเหตุการณ์ในชีต Report ของวันนี้ด้วย (คอลัมน์ ผู้รับทราบเหตุการณ์ / ผู้รับทราบผลดำเนินการ)",
     "• ชีตนี้เก็บเฉพาะเดือนปัจจุบัน เมื่อขึ้นเดือนใหม่ แถวของเดือนเก่าจะถูกย้ายไปชีต " + ACK_ARCHIVE_PREFIX + "ปี-เดือน (เช่น " + ACK_ARCHIVE_PREFIX + "2026-10)",
     "• ชีต " + ACK_ARCHIVE_PREFIX + "ปี-เดือน เก็บย้อนหลัง " + keepText_() + " เก่ากว่านั้นจะถูกลบอัตโนมัติ"
   ];
@@ -425,7 +440,8 @@ function appendReadings_(ss, rows, batchId) {
  * Per-device state {temp, hum, off} is rebuilt by replaying today's Report rows, so a row is written
  * only when the state really changes. Rows not dated today are ignored (late backlog from yesterday).
  * The whole table is rewritten newest-first; rows from this update get a highlight background.
- * Column 6 (acknowledgers) is carried over from the existing rows; new rows start with "".
+ * Columns 6 (event acknowledgers) and 7 (action-result acknowledgers) are carried over from the
+ * existing rows; new rows start with "".
  */
 function pushReport_(ss, items) {
   clearReportIfNewDay_(ss);
@@ -442,7 +458,7 @@ function pushReport_(ss, items) {
     const name = it[1];
     if (!name || Utilities.formatDate(it[0], tz, J_DATE) !== today) return;
     applyReading_(stateOf_(states, name), it[4], function (text) {
-      fresh.push([it[0], name, it[2], it[3], text, ""]);
+      fresh.push([it[0], name, it[2], it[3], text, "", ""]);
     });
   });
   if (fresh.length === 0) return 0;
@@ -460,15 +476,15 @@ function pushReport_(ss, items) {
   body.setValues(vals);
   body.setFontColors(vals.map(function (r) {
     const c = colorOf_(r[4]);
-    return [c, c, c, c, c, ACK_FONT];
+    return [c, c, c, c, c, ACK_FONT, ACK_FONT];
   }));
   body.setBackgrounds(all.map(function (x) {
     const bg = x.isNew ? NEW_ROW_BG : "#FFFFFF";
-    return [bg, bg, bg, bg, bg, bg];
+    return REPORT_FORMATS.map(function () { return bg; });
   }));
   try {  // cosmetic: names of acknowledgers are listed one per line
     body.setVerticalAlignment("top");
-    sheet.getRange(2, REPORT_ACK_COL, vals.length, 1).setWrapStrategy(SpreadsheetApp.WrapStrategy.WRAP);
+    sheet.getRange(2, REPORT_ACK_COL, vals.length, REPORT_PEOPLE_COLS).setWrapStrategy(SpreadsheetApp.WrapStrategy.WRAP);
     sheet.autoResizeRows(2, vals.length);
   } catch (err) {
     console.error("Report formatting failed: " + err);
@@ -628,7 +644,9 @@ function migrateAckSheetName_(ss) {
 
 /** Events row: [ts, location, device_id, event, temp, hum, detail]. Events "ACKNOWLEDGED",
  *  "STEP_DONE" and "ACTION_ACKNOWLEDGED" each become ONE row in the Ack sheet (column E tells which);
- *  other events are ignored.
+ *  other events are ignored. ACKNOWLEDGED and ACTION_ACKNOWLEDGED are also added to the Report sheet
+ *  (column F and column G respectively). In Ack, the person is stored in columns J / K
+ *  ("name – position") for the ACKNOWLEDGED / ACTION_ACKNOWLEDGED rows; STEP_DONE rows have no name column.
  *  ACKNOWLEDGED detail        = "<title> | รับทราบโดย <n> | ตำแหน่ง: <position>"
  *  STEP_DONE detail           = "<title> | <guide title> | ข้อ <n>: <step text> | ทำโดย <name> | ตำแหน่ง: <position>"
  *  ACTION_ACKNOWLEDGED detail = "<title> | <guide title> | รับทราบผลดำเนินการโดย <name> | ตำแหน่ง: <position>"
@@ -636,7 +654,7 @@ function migrateAckSheetName_(ss) {
 function appendAcks_(ss, rows) {
   migrateAckLayout_(ss);   // old 8-column Ack / separate Action sheets -> this layout (no-op once done)
   const out = [];
-  const acks = [];         // acknowledgements only: they are also listed in the Report sheet
+  const acks = [];         // ACKNOWLEDGED + ACTION_ACKNOWLEDGED: also listed in the Report sheet
   rows.forEach(function (row) {
     if (!Array.isArray(row) || row.length < 7) return;
     const kind = str_(row[3]).toUpperCase();
@@ -647,16 +665,19 @@ function appendAcks_(ss, rows) {
     if (kind === "ACKNOWLEDGED") {
       const p = parseAck_(row[6]);
       acks.push({ ts: ts, device: device, deviceId: deviceId, title: p.title,
-                  name: p.name, position: p.position, temp: temp, hum: hum });
-      out.push([ts, device, deviceId, p.title, TYPE_ACK, "", "", p.name, p.position, temp, hum]);
+                  name: p.name, position: p.position, temp: temp, hum: hum, col: REPORT_ACK_COL });
+      out.push([ts, device, deviceId, eventLabel_(p.title), TYPE_ACK, "", "", temp, hum,
+                personText_(p.name, p.position), ""]);
     } else if (kind === "STEP_DONE") {
       const p = parseStep_(row[6]);
-      out.push([ts, device, deviceId, p.title, TYPE_STEP, p.topic, stepText_(p.number, p.text),
-                p.name, p.position, temp, hum]);
+      out.push([ts, device, deviceId, eventLabel_(p.title), TYPE_STEP, p.topic, stepText_(p.number, p.text),
+                temp, hum, "", ""]);
     } else {
       const p = parseActionAck_(row[6]);
-      out.push([ts, device, deviceId, p.title, TYPE_ACTION_ACK, p.topic, "",
-                p.name, p.position, temp, hum]);
+      acks.push({ ts: ts, device: device, deviceId: deviceId, title: p.title,
+                  name: p.name, position: p.position, temp: temp, hum: hum, col: REPORT_ACT_COL });
+      out.push([ts, device, deviceId, eventLabel_(p.title), TYPE_ACTION_ACK, p.topic, "",
+                temp, hum, "", personText_(p.name, p.position)]);
     }
   });
   if (out.length === 0) return 0;
@@ -747,7 +768,27 @@ function parseActionAck_(detail) {
   };
 }
 
+/** "name – position" (same wording as the Report columns, without the time). */
+function personText_(name, position) {
+  const n = str_(name) || "ไม่ทราบชื่อ";
+  const p = str_(position);
+  return p ? n + " – " + p : n;
+}
+
 function stepText_(number, text) { return number === "" ? text : "ข้อ " + number + ": " + text; }
+
+/**
+ * Alarm title from Telegram -> same wording as the Report sheet.
+ *   "TEMPERATURE TOO HIGH (started 14:41:14)" -> "TEMP HIGH (เริ่ม 14:41:14)"
+ * Unknown titles are kept as they are.
+ */
+function eventLabel_(title) {
+  const s = str_(title);
+  const st = canon_(s);
+  if (ABN_TYPES.indexOf(st) < 0 && st !== "TEMP RECOVERED" && st !== "HUMIDITY RECOVERED" && st !== "ONLINE") return s;
+  const m = /\(\s*started\s+([^)]+?)\s*\)/i.exec(s);
+  return m ? st + " (เริ่ม " + m[1] + ")" : st;
+}
 
 /** Manual test from the editor: writes one sample "ดำเนินการ" row to Ack (delete it afterwards). */
 function testStepRow() {
@@ -756,7 +797,8 @@ function testStepRow() {
     "TEMPERATURE TOO HIGH | ข้อควรปฏิบัติ: ตู้เย็นเก็บวัคซีนเสีย | ข้อ 1: ทดสอบ | ทำโดย ทดสอบ | ตำแหน่ง: ทดสอบ"]]);
 }
 
-/** Add "name – position (HH:mm)" to the newest matching abnormal Report row of that device. */
+/** Add "name – position (HH:mm)" to the newest matching abnormal Report row of that device,
+ *  in column F (REPORT_ACK_COL) or G (REPORT_ACT_COL). */
 function attachAcksToReport_(ss, acks) {
   const sheet = ss.getSheetByName(REPORT_SHEET);
   if (!sheet) return;
@@ -764,7 +806,6 @@ function attachAcksToReport_(ss, acks) {
   if (lastR < 2) return;
   const tz = ss.getSpreadsheetTimeZone();
   const vals = sheet.getRange(2, 1, lastR - 1, REPORT_HEADER.length).getValues();
-  const idx = REPORT_ACK_COL - 1;
   let changed = false;
 
   acks.forEach(function (a) {
@@ -779,6 +820,7 @@ function attachAcksToReport_(ss, acks) {
     });
     if (best < 0) return;   // e.g. alarm started yesterday: Report was cleared, history is in the Ack sheet
 
+    const idx = a.col - 1;
     const line = (a.name || "ไม่ทราบชื่อ") + (a.position ? " – " + a.position : "") +
                  " (" + Utilities.formatDate(a.ts, tz, "HH:mm") + ")";
     const cur = str_(vals[best][idx]);
@@ -788,11 +830,13 @@ function attachAcksToReport_(ss, acks) {
   });
   if (!changed) return;
 
-  const col = sheet.getRange(2, REPORT_ACK_COL, vals.length, 1);
-  col.setNumberFormat("@");
-  col.setValues(vals.map(function (r) { return [r[idx]]; }));
+  const cols = sheet.getRange(2, REPORT_ACK_COL, vals.length, REPORT_PEOPLE_COLS);   // F:G
+  cols.setNumberFormat("@");
+  cols.setValues(vals.map(function (r) {
+    return [r[REPORT_ACK_COL - 1], r[REPORT_ACT_COL - 1]];
+  }));
   try {
-    col.setWrapStrategy(SpreadsheetApp.WrapStrategy.WRAP).setFontColor(ACK_FONT).setVerticalAlignment("top");
+    cols.setWrapStrategy(SpreadsheetApp.WrapStrategy.WRAP).setFontColor(ACK_FONT).setVerticalAlignment("top");
     sheet.autoResizeRows(2, vals.length);
   } catch (err) {
     console.error("ack formatting failed: " + err);
@@ -851,7 +895,7 @@ function mergeAckSheet_(ss, spec, newRows) {
   const seen = {};
   const merged = [];
   existing.concat(newRows).forEach(function (r) {
-    const key = [time(r), r[1], r[2], r[3], r[4], r[5], r[6], r[7]].join("|");   // time, device, id, alarm, type, guide, step, person
+    const key = [time(r), r[1], r[2], r[3], r[4], r[5], r[6], r[9], r[10]].join("|");   // time, device, id, alarm, type, guide, step, who(ack), who(action)
     if (seen[key]) return;
     seen[key] = true;
     merged.push(r);
@@ -884,6 +928,9 @@ function migrateAckLayout_(ss) {
     migrateOldAckSheet_(ss, sh, am ? ackArchiveSpec_(am[1]) : ackSpec_());
   });
 
+  migrateAckColumns_(ss);     // older Ack layouts with the column "ผู้ดำเนินการ" -> 12 columns (with ตำแหน่ง)
+  migrateAckDropPosition_(ss); // layout with ตำแหน่ง (column H) -> 11 columns
+
   const tz = ss.getSpreadsheetTimeZone();
   const thisMonth = Utilities.formatDate(new Date(), tz, J_MONTH);
   names.forEach(function (name) {
@@ -898,7 +945,7 @@ function migrateAckLayout_(ss) {
         if (!(r[0] instanceof Date)) return;
         const m = Utilities.formatDate(r[0], tz, J_MONTH);
         (byMonth[m] = byMonth[m] || []).push(
-          [r[0], r[1], r[2], r[3], TYPE_STEP, r[4], stepText_(r[5], r[6]), r[7], r[8], r[9], r[10]]);
+          [r[0], r[1], r[2], r[3], TYPE_STEP, r[4], stepText_(r[5], r[6]), r[9], r[10], "", ""]);
       });
     }
     Object.keys(byMonth).sort().forEach(function (m) {
@@ -908,13 +955,65 @@ function migrateAckLayout_(ss) {
   });
 }
 
+/**
+ * "Ack" and "Ack_YYYY-MM" that still have the column "ผู้ดำเนินการ" (column H; 11-column layout, or the
+ * 13-column layout with the two "ชื่อ – ตำแหน่ง" columns) -> 12-column layout (with ตำแหน่ง, later removed by
+ * migrateAckDropPosition_): time, device, id, event, type, guide, step, position, temp, hum, who acknowledged event, who acknowledged action.
+ * The "ผู้ดำเนินการ" name is dropped; for 11-column sheets K / L are filled from it first (name – position).
+ * The old explanation block (right of the table) is cleared; ensureSheet_ rewrites it. No-op once migrated.
+ */
+function migrateAckColumns_(ss) {
+  const n = ACK_HEADER.length;
+  ss.getSheets().forEach(function (sh) {
+    const name = sh.getName();
+    const am = ACK_ARCHIVE_RE.exec(name);
+    if (name !== ACK_SHEET && !am) return;
+    if (sh.getRange(1, 5).getValue() !== ACK_HEADER[4]) return;                      // not an "ประเภท" layout (old 8-column: handled before)
+    if (sh.getRange(1, 8).getValue() !== OLD_ACK_PERSON_HEADER) return;              // already migrated
+    const wide = sh.getRange(1, 12).getValue() === OLD_ACK_EVENT_PERSON_HEADER;      // 13-column layout?
+    const oldCols = wide ? 13 : 11;
+
+    const last = lastRow_(sh);
+    const old = last >= 2 ? sh.getRange(2, 1, last - 1, oldCols).getValues() : [];
+    const rows = old.map(function (r) {
+      const who = personText_(r[7], r[8]);
+      const evt = wide ? r[11] : (r[4] === TYPE_ACK ? who : "");
+      const act = wide ? r[12] : (r[4] === TYPE_ACTION_ACK ? who : "");
+      return [r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[8], r[9], r[10], evt, act];
+    });
+
+    const maxC = sh.getMaxColumns();
+    if (maxC >= n) sh.getRange(1, n, sh.getMaxRows(), maxC - n + 1).clear();         // old notes block / leftover columns
+    if (sh.getMaxColumns() < n) sh.insertColumnsAfter(sh.getMaxColumns(), n - sh.getMaxColumns());
+    if (rows.length) {
+      const rng = sh.getRange(2, 1, rows.length, n);
+      rng.setNumberFormats(rows.map(function () { return ACK_FORMATS; }));
+      rng.setValues(rows);
+    }
+    ensureSheet_(ss, am ? ackArchiveSpec_(am[1]) : ackSpec_(), true);               // new header, widths, explanation block
+  });
+}
+
+/** Ack / Ack_YYYY-MM with the column "ตำแหน่ง" (column H) -> that column is deleted (data of the other columns moves left). */
+function migrateAckDropPosition_(ss) {
+  ss.getSheets().forEach(function (sh) {
+    const name = sh.getName();
+    const am = ACK_ARCHIVE_RE.exec(name);
+    if (name !== ACK_SHEET && !am) return;
+    if (sh.getRange(1, 8).getValue() !== OLD_ACK_POSITION_HEADER) return;   // already migrated
+    sh.deleteColumn(8);
+    ACK_WIDTHS.forEach(function (w, i) { sh.setColumnWidth(i + 1, w); });
+    ensureSheet_(ss, am ? ackArchiveSpec_(am[1]) : ackSpec_(), true);       // explanation block moved left: rewrite it
+  });
+}
+
 function migrateOldAckSheet_(ss, sh, spec) {
   const n = ACK_HEADER.length;
   const last = lastRow_(sh);
   const rows = last >= 2
     ? sh.getRange(2, 1, last - 1, 8).getValues()
         .filter(function (r) { return r.some(function (v) { return v !== ""; }); })
-        .map(function (r) { return [r[0], r[1], r[2], r[3], TYPE_ACK, "", "", r[4], r[5], r[6], r[7]]; })
+        .map(function (r) { return [r[0], r[1], r[2], r[3], TYPE_ACK, "", "", r[6], r[7], personText_(r[4], r[5]), ""]; })
     : [];
 
   // The old explanation block sat right of the old table (columns J..): it would now cover the new columns.
@@ -1561,7 +1660,7 @@ function archiveSpec_(month) {
 
 function reportSpec_() {
   return { name: REPORT_SHEET, header: REPORT_HEADER, bg: "#FCE8E6", index: 0,
-           widths: [150, 200, 120, 110, 190, 280], resetBody: false, notes: reportNotes_ };
+           widths: [150, 200, 120, 110, 190, 280, 280], resetBody: false, notes: reportNotes_ };
 }
 
 function ackSpec_() {
@@ -1571,7 +1670,7 @@ function ackSpec_() {
 
 function ackArchiveSpec_(month) {
   return { name: ACK_ARCHIVE_PREFIX + month, header: ACK_HEADER, bg: "#C6DAFC", index: 9999,
-           widths: ACK_WIDTHS, resetBody: false, notes: null };
+           widths: ACK_WIDTHS, resetBody: false, notes: ackNotes_ };
 }
 
 function summarySpec_() {
@@ -1588,7 +1687,7 @@ function setupSheets() {
 function setupSheets_(ss) {
   migrateAckSheetName_(ss);   // "Acknowledgements" -> "Ack" (before ensureSheet_ so no empty duplicate is created)
   migrateAckLayout_(ss);      // old 8-column Ack and the separate Action sheets -> one Ack layout
-  migrateReportLayout_(ss);   // before ensureSheet_: the old notes block sat in column G
+  migrateReportLayout_(ss);   // before ensureSheet_: the old notes block sat in column H
   ensureSheet_(ss, reportSpec_(), true);
   ensureSheet_(ss, summarySpec_(), true);
   ensureSheet_(ss, readingsSpec_(readingsName_(new Date(), ss.getSpreadsheetTimeZone())), true);
@@ -1602,14 +1701,21 @@ function setupSheets_(ss) {
   }
 }
 
-/** Report used to have 5 table columns + notes in G. Clear everything right of the table once. */
+/** Report went through 5 / 6 / 7 / 8 table columns and the notes block moved each time.
+ *  Current layout: 7 table columns, column H empty, notes from column I.
+ *  Anything right of the table that does not match (old notes block, the removed 8th column) is cleared once. */
 function migrateReportLayout_(ss) {
   const sh = ss.getSheetByName(REPORT_SHEET);
   if (!sh) return;
   const n = REPORT_HEADER.length;
-  if (sh.getRange(1, n).getValue() === REPORT_HEADER[n - 1]) return;   // already migrated
-  const cols = sh.getMaxColumns() - n + 1;
-  if (cols > 0) sh.getRange(1, n, sh.getMaxRows(), cols).clearContent();
+  const lastOk = sh.getRange(1, n).getValue() === REPORT_HEADER[n - 1];
+  if (lastOk && sh.getRange(1, n + 1).getValue() === "") return;       // already migrated
+  const from = lastOk ? n + 1 : n;                                     // keep the 7th column when it is already right
+  const cols = sh.getMaxColumns() - from + 1;
+  if (cols > 0) {
+    const rng = sh.getRange(1, from, sh.getMaxRows(), cols);
+    if (lastOk) rng.clear(); else rng.clearContent();                  // removed column: wipe its colours too
+  }
 }
 
 /** Daily_/Weekly_/Monthly_Summary were merged into "Summary" (derived data: rebuildAllSummaries refills it). */
