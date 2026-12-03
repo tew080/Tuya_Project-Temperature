@@ -9,6 +9,8 @@ Alerts for outages and temperature problems carry an inline keyboard:
           did it and logs a STEP_DONE event (Google Sheet "Ack").
         STEP_ENABLED=0: every entry is a URL button that opens the guide page.
         [⬅ กลับ]
+  [✅ รับทราบผลดำเนินการ]                  -> under the guide button (STEP_ENABLED=1);
+                                              logs an ACTION_ACKNOWLEDGED event
 
 The list of guides, the checklist and the acknowledgement use callback buttons.
 After an acknowledgement the names are listed under the message and, with ACK_PIN=1,
@@ -53,7 +55,8 @@ CB_BACK = "g:back"
 CB_ACK = "ack"                  # constant: the episode is looked up from the message id
 CB_STEP_OPEN = "s:t:"           # + guide key        -> post the checklist of that guide
 CB_STEP_DONE = "s:d:"           # + guide key + ":" + step number -> mark the step done
-CB_ACTION_ACK = "aack:"         # + guide key        -> "รับทราบผลดำเนินการ" on a checklist
+CB_ACTION_ACK = "aack"          # "รับทราบผลดำเนินการ" on an alert (episode from the message id)
+ACTION_TOPIC = "alert"          # AckStore key: one list per episode, not per guide
 GUIDES_BUTTON = "📋 ข้อควรปฏิบัติ / บันทึกการดำเนินการ"
 ACK_BUTTON = "✅ รับทราบเหตุการณ์"
 ACTION_ACK_BUTTON = "✅ รับทราบผลดำเนินการ"
@@ -118,10 +121,11 @@ def _keyboard(*rows: list[dict | None]) -> dict:
     return {"inline_keyboard": [row for row in kept if row]}
 
 
-def main_keyboard(ack: bool = False, guides: bool = True) -> dict:
+def main_keyboard(ack: bool = False, guides: bool = True, action: bool = False) -> dict:
     return _keyboard(
         [_ack_button(ack)],
         [{"text": GUIDES_BUTTON, "callback_data": CB_MENU} if guides else None],
+        [{"text": ACTION_ACK_BUTTON, "callback_data": CB_ACTION_ACK} if action else None],
     )
 
 
@@ -139,13 +143,12 @@ def guides_keyboard(urls: dict[str, str], steps: bool) -> dict:
 
 
 def checklist_keyboard(key: str, done: set[int] | dict[int, object]) -> dict:
-    """One button per step + the action-acknowledgement button at the bottom."""
+    """One button per step."""
     rows = []
     for number in range(1, len(GUIDE_STEPS[key]) + 1):
         label = (f"✅ ข้อ {number} — บันทึกแล้ว" if number in done
                  else f"☐ ข้อ {number} — ดำเนินการแล้ว")
         rows.append([{"text": label, "callback_data": f"{CB_STEP_DONE}{key}:{number}"}])
-    rows.append([{"text": ACTION_ACK_BUTTON, "callback_data": f"{CB_ACTION_ACK}{key}"}])
     return {"inline_keyboard": rows}
 
 
@@ -368,16 +371,23 @@ class TelegramNotifier:
                 del self._ctx[message_id]
 
     def _ack_block(self, episode: str | None) -> str:
-        acks = self._acks.acks(episode) if self._acks else []
-        if not acks:
+        """Both acknowledgement lists shown under an alert."""
+        if not self._acks:
             return ""
-        lines = [SEPARATOR, "✅ <b>รับทราบเหตุการณ์แล้ว</b>"]
-        for number, ack in enumerate(acks, 1):
-            lines.append(
-                f"{number}. {_esc(ack.name)} — {_esc(ack.position)} "
-                f"<i>({ack.ts:%H:%M})</i>"
-            )
-        return "\n" + "\n".join(lines)
+        lines: list[str] = []
+        for heading, acks in (
+            ("รับทราบเหตุการณ์แล้ว", self._acks.acks(episode)),
+            ("รับทราบผลดำเนินการแล้ว", self._acks.action_acks(episode, ACTION_TOPIC)),
+        ):
+            if not acks:
+                continue
+            lines += [SEPARATOR, f"✅ <b>{heading}</b>"]
+            for number, ack in enumerate(acks, 1):
+                lines.append(
+                    f"{number}. {_esc(ack.name)} — {_esc(ack.position)} "
+                    f"<i>({ack.ts:%H:%M})</i>"
+                )
+        return "".join("\n" + line for line in lines)
 
     # ── sending ───────────────────────────────────────────────────────────
 
@@ -410,7 +420,7 @@ class TelegramNotifier:
 
         payload: dict = {
             "chat_id": self._chat_id,
-            "text": (text + (self._ack_block(episode) if ack_on else ""))[:MAX_MESSAGE_LENGTH],
+            "text": (text + (self._ack_block(episode) if ack_on or steps_on else ""))[:MAX_MESSAGE_LENGTH],
             "parse_mode": "HTML",
             "disable_web_page_preview": True,
         }
@@ -420,7 +430,7 @@ class TelegramNotifier:
         if guides_on or ack_on:
             if guides_on:
                 self._refresh_guides()
-            payload["reply_markup"] = main_keyboard(ack_on, guides_on)
+            payload["reply_markup"] = main_keyboard(ack_on, guides_on, steps_on)
 
         anchor = None
         if episode and phase in ("ongoing", "end"):
@@ -594,8 +604,8 @@ class TelegramNotifier:
         if data == CB_ACK:
             self._handle_ack(query, query_id, message_id)
             return
-        if data.startswith(CB_ACTION_ACK):
-            self._handle_action_ack(query, query_id, message_id, data)
+        if data == CB_ACTION_ACK:
+            self._handle_action_ack(query, query_id, message_id)
             return
         if data.startswith(CB_STEP_DONE):
             self._handle_step_done(query, query_id, message_id, data)
@@ -611,7 +621,7 @@ class TelegramNotifier:
         if data == CB_MENU and ctx and ctx.guides:
             self._set_keyboard(message_id, guides_keyboard(self._guides.urls, ctx.steps))
         elif data == CB_BACK:
-            self._set_keyboard(message_id, main_keyboard(ack, bool(ctx and ctx.guides)))
+            self._set_keyboard(message_id, main_keyboard(ack, bool(ctx and ctx.guides), bool(ctx and ctx.steps)))
 
     def _handle_ack(self, query: dict, query_id: str, message_id: int | None) -> None:
         ctx = self._recall(message_id)
@@ -635,14 +645,7 @@ class TelegramNotifier:
 
         if is_new:
             print(f"Acknowledged: {ctx.device.name} | {ctx.title} | {name} | {position}")
-            self._api("editMessageText", {
-                "chat_id": self._chat_id,
-                "message_id": message_id,
-                "text": (ctx.text + self._ack_block(episode))[:MAX_MESSAGE_LENGTH],
-                "parse_mode": "HTML",
-                "disable_web_page_preview": True,
-                "reply_markup": main_keyboard(True, ctx.guides),
-            })
+            self._refresh_alert(message_id, ctx)
 
         # Outside the `is_new` block: a repeat press retries a pin that failed earlier.
         if self._acks.cfg.pin:
@@ -688,59 +691,46 @@ class TelegramNotifier:
         url = self._guides.urls.get(sctx.key)
         if url:
             lines.append(f'📋 <a href="{escape(url, quote=True)}">เปิดหน้าข้อควรปฏิบัติ</a>')
-        # action acknowledgements ("รับทราบผลดำเนินการ")
-        action_acks = self._acks.action_acks(sctx.episode, sctx.key) if self._acks else []
-        if action_acks:
-            lines.append(SEPARATOR)
-            lines.append("✅ <b>รับทราบผลดำเนินการแล้ว</b>")
-            for number, aack in enumerate(action_acks, 1):
-                lines.append(
-                    f"{number}. {_esc(aack.name)} — {_esc(aack.position)} "
-                    f"<i>({aack.ts:%H:%M})</i>"
-                )
         return "\n".join(lines)[:MAX_MESSAGE_LENGTH]
 
-    def _handle_action_ack(
-        self, query: dict, query_id: str, message_id: int | None, data: str
-    ) -> None:
-        """Record "รับทราบผลดำเนินการ" on a checklist (fixed position from ACTION_ACK_POSITION)."""
-        key = data[len(CB_ACTION_ACK):]
-        with self._ctx_lock:
-            sctx = self._step_ctx.get(message_id) if message_id is not None else None
-        if (
-            self._acks is None or sctx is None or sctx.key != key
-            or key not in GUIDE_STEPS
-        ):
+    def _refresh_alert(self, message_id: int | None, ctx: _MsgCtx) -> None:
+        """Redraw an alert with the current acknowledgement lists."""
+        self._api("editMessageText", {
+            "chat_id": self._chat_id,
+            "message_id": message_id,
+            "text": (ctx.text + self._ack_block(ctx.episode))[:MAX_MESSAGE_LENGTH],
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+            "reply_markup": main_keyboard(ctx.ack, ctx.guides, ctx.steps),
+        })
+
+    def _handle_action_ack(self, query: dict, query_id: str, message_id: int | None) -> None:
+        """Record "รับทราบผลดำเนินการ" on an alert (fixed position from ACTION_ACK_POSITION)."""
+        ctx = self._recall(message_id)
+        if self._acks is None or ctx is None or not ctx.steps or not ctx.episode:
             self._answer_callback(query_id, "ปุ่มนี้หมดอายุแล้ว")
             return
 
         user_id, name, _ = self._who(query)
         position = (self._acks.cfg.action_ack_position or "").strip() or "ไม่ระบุตำแหน่ง"
+        # Guides that have ticked steps go into the log's guide field.
+        topics = ", ".join(
+            GUIDE_PAGES[key]["title"] for key in GUIDE_STEPS
+            if self._acks.steps(ctx.episode, key)
+        ) or "ไม่มีข้อที่บันทึก"
 
         is_new = self._acks.add_action_ack(ActionAck(
-            episode=sctx.episode, topic=key, topic_title=GUIDE_PAGES[key]["title"],
+            episode=ctx.episode, topic=ACTION_TOPIC, topic_title=topics,
             user_id=user_id, name=name, position=position,
-            ts=datetime.now(), device=sctx.device, reading=sctx.reading, title=sctx.title,
+            ts=datetime.now(), device=ctx.device, reading=ctx.reading, title=ctx.title,
         ))
         self._answer_callback(
             query_id,
             "บันทึกการรับทราบผลดำเนินการแล้ว" if is_new else "คุณรับทราบผลดำเนินการนี้แล้ว",
         )
-        if not is_new:
-            return
-
-        print(
-            f"Action acknowledged: {sctx.device.name} | {key} | {name} | {position}"
-        )
-        done = self._acks.steps(sctx.episode, key)
-        self._api("editMessageText", {
-            "chat_id": self._chat_id,
-            "message_id": message_id,
-            "text": self._checklist_text(sctx),
-            "parse_mode": "HTML",
-            "disable_web_page_preview": True,
-            "reply_markup": checklist_keyboard(key, done),
-        })
+        if is_new:
+            print(f"Action acknowledged: {ctx.device.name} | {ctx.title} | {name} | {position}")
+            self._refresh_alert(message_id, ctx)
 
     def _handle_step_open(self, query_id: str, message_id: int | None, data: str) -> None:
         """Post the checklist of one guide (once per episode and guide)."""
@@ -751,7 +741,7 @@ class TelegramNotifier:
             return
 
         self._set_keyboard(  # close the guide list either way
-            message_id, main_keyboard(ctx.ack, True)
+            message_id, main_keyboard(ctx.ack, True, ctx.steps)
         )
         with self._ctx_lock:
             exists = any(
