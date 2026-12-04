@@ -16,6 +16,11 @@ The list of guides, the checklist and the acknowledgement use callback buttons.
 After an acknowledgement the names are listed under the message and, with ACK_PIN=1,
 the episode's first message is pinned until the episode ends.
 The Google Sheet link (SHEET_URL) is a clickable text line inside the message.
+Alarms older than BOARD_AFTER are collected in ONE pinned summary message, which is
+edited every cycle and posted again every BOARD_REPEAT. Their separate [ONGOING]
+reminders stop on Telegram. When an alarm ends, its [ONGOING] messages are deleted;
+when no long alarm is left, the summary is unpinned and deleted.
+
 Reply anchors and pins of running alarms are cached in data/telegram_cache.json, so
 a restart does not break the start -> ongoing -> recovered reply thread.
 """
@@ -34,6 +39,7 @@ from pathlib import Path
 import requests
 
 from .ack_store import Ack, AckStore, ActionAck, StepDone
+from .board import Alarm
 from .guide_pages import GUIDE_PAGES, GUIDE_STEPS, GuidePages
 from .line_notifier import BRAND_HEADER, FOOTER_TEXT
 from .models import Device, Reading
@@ -76,6 +82,15 @@ DEFAULT_EMOJI = "⚪"
 SEPARATOR = "──────────────"
 # Episodes that get the guide keyboard: outage / offline sensor / temperature problems.
 GUIDE_EPISODE_SUFFIXES = (":offline", ":temp_low", ":temp_high")
+BOARD_FILE = Path(__file__).resolve().parent.parent / "data" / "telegram_board.json"
+BOARD_LABELS = {
+    "temp_low": ("🔵", "อุณหภูมิต่ำ"),
+    "temp_high": ("🔴", "อุณหภูมิสูง"),
+    "hum": ("🟠", "ความชื้นสูง"),
+    "offline": ("⚫", "ออฟไลน์"),
+    "read": ("⚫", "อ่านค่าไม่ได้"),
+}
+RESOLVED_TEXT = "✅ กลับมาปกติแล้ว"
 
 
 @dataclass(frozen=True)
@@ -291,6 +306,40 @@ class _EpisodeCache:
             return self._pop("pinned", episode)
 
 
+class _BoardStore:
+    """Message ids that must be removed later: the summary and the [ONGOING] reminders.
+    Saved to a file so a restart does not leave them behind. Main loop only."""
+
+    def __init__(self, path: Path, chat_id: str) -> None:
+        self._path = Path(path)
+        self._chat_id = str(chat_id)
+        self.board: dict | None = None            # {"id", "at", "text"}
+        self.repeats: dict[str, list[int]] = {}   # episode -> [ONGOING] message ids
+        self.trash: list[int] = []                # to remove; retried until Telegram answers
+        try:
+            raw = json.loads(self._path.read_text(encoding="utf-8"))
+            if str(raw.get("chat_id")) == self._chat_id:
+                self.board = raw.get("board")
+                self.repeats = dict(raw.get("repeats") or {})
+                self.trash = list(raw.get("trash") or [])
+        except FileNotFoundError:
+            pass
+        except Exception as error:  # corrupt file must never stop the monitor
+            print(f"Could not read Telegram summary file (starting empty): {error!r}")
+
+    def save(self) -> None:
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._path.with_suffix(".tmp")
+            tmp.write_text(json.dumps({
+                "chat_id": self._chat_id, "board": self.board,
+                "repeats": self.repeats, "trash": self.trash,
+            }, ensure_ascii=False, indent=1), encoding="utf-8")
+            os.replace(tmp, self._path)
+        except OSError as error:
+            print(f"Could not save Telegram summary file: {error!r}")
+
+
 class TelegramNotifier:
     def __init__(
         self,
@@ -321,6 +370,11 @@ class TelegramNotifier:
         self._ctx: OrderedDict[int, _MsgCtx] = OrderedDict()   # message_id -> context
         self._ctx_lock = threading.Lock()
         self._step_ctx: OrderedDict[int, _StepCtx] = OrderedDict()   # checklist message_id -> context
+        # pinned summary (main loop only)
+        self._board = _BoardStore(BOARD_FILE, str(chat_id))
+        self._boarded: set[str] = set()          # episodes shown in the summary now
+        self._latest_alert: dict[str, int] = {}  # episode -> newest message with live buttons
+        self._first_alert: dict[str, int] = {}  # episode -> first alarm message of this run
 
     # ── lifecycle ─────────────────────────────────────────────────────────
 
@@ -412,6 +466,8 @@ class TelegramNotifier:
         phase "start" remembers the message for `episode`; "ongoing" and "end"
         reply to it, and "end" forgets it (and unpins it).
         """
+        if phase == "ongoing" and episode in self._boarded:
+            return True  # the pinned summary reminds for this alarm
         ack_on = self._acks is not None and self._acks.wants_button(episode, phase)
         guides_on = guide_needed(episode, phase)
         steps_on = guides_on and self._acks is not None and self._acks.cfg.steps
@@ -445,12 +501,20 @@ class TelegramNotifier:
                 message_id,
                 _MsgCtx(episode, device, reading, title, text, guides_on, ack_on, steps_on),
             )
+            self._latest_alert[episode] = message_id
+            if phase == "start":
+                self._first_alert[episode] = message_id
+        if accepted and message_id is not None and episode and phase == "ongoing":
+            self._board.repeats.setdefault(episode, []).append(message_id)
+            self._board.save()
         if accepted and episode:
             if phase == "start" and message_id is not None:
                 self._cache.set_anchor(episode, message_id)
             elif phase == "end":
                 self._cache.drop_anchor(episode)
                 self._close_checklists(episode)
+                self._finalize_first_message(episode)  # before the lists are cleared
+                self._remove_repeats(episode)
                 self._forget_episode(episode)
                 pinned = self._cache.release_pin(episode)   # always forget: the next alarm may pin again
                 if self._acks is not None:
@@ -551,6 +615,169 @@ class TelegramNotifier:
                 print(f"Unpinned message {target} for {episode}")
         except requests.RequestException as error:
             print("Unpin error:", self._redact(error))
+
+    # ── pinned summary of long-running alarms (main loop) ─────────────────
+
+    def _main_api(self, method: str, payload: dict) -> tuple[bool | None, dict]:
+        """(True, body) accepted | (False, body) refused | (None, {}) try again later."""
+        try:
+            response = self._session.post(
+                f"{TELEGRAM_API}/bot{self._token}/{method}",
+                json=payload, timeout=REQUEST_TIMEOUT,
+            )
+            body = response.json()
+        except (requests.RequestException, ValueError) as error:
+            print(f"Telegram {method} error:", self._redact(error))
+            return None, {}
+        if response.status_code == 200 and body.get("ok") is True:
+            return True, body
+        description = str(body.get("description", ""))
+        if "message is not modified" in description:
+            return True, body
+        print(f"Telegram {method} error:", response.status_code, self._redact(description))
+        if response.status_code == 429 or response.status_code >= 500:
+            return None, body
+        return False, body
+
+    def _remove_message(self, message_id: int) -> bool:
+        """Delete a message. If Telegram refuses (older than 48 h), replace its text and
+        drop the buttons. False = network trouble, try again later."""
+        target = {"chat_id": self._chat_id, "message_id": message_id}
+        ok, body = self._main_api("deleteMessage", target)
+        if ok is False and "not found" not in str(body.get("description", "")):
+            self._main_api("unpinChatMessage", target)
+            ok, _ = self._main_api("editMessageText", {**target, "text": RESOLVED_TEXT})
+        return ok is not None
+
+    def _empty_trash(self) -> None:
+        if not self._board.trash:
+            return
+        for message_id in list(self._board.trash):
+            if not self._remove_message(message_id):
+                break
+            self._board.trash.remove(message_id)
+        self._board.save()
+
+    def _remove_repeats(self, episode: str) -> None:
+        """Alarm ended: delete its [ONGOING] reminders."""
+        self._boarded.discard(episode)
+        self._latest_alert.pop(episode, None)
+        self._board.trash += self._board.repeats.pop(episode, [])
+        self._board.save()
+        self._empty_trash()
+
+    def _finalize_first_message(self, episode: str) -> None:
+        """The first alarm message stays: write the complete acknowledgement lists on it,
+        because presses made on a reminder are about to be deleted with that reminder."""
+        anchor_id = self._first_alert.pop(episode, None)
+        ctx = self._recall(anchor_id)
+        block = self._ack_block(episode)
+        if ctx is None or not block:
+            return
+        self._main_api("editMessageText", {
+            "chat_id": self._chat_id,
+            "message_id": anchor_id,
+            "text": (ctx.text + block)[:MAX_MESSAGE_LENGTH],
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+        })
+
+    def _message_link(self, message_id: int | None) -> str | None:
+        chat = str(self._chat_id)
+        if message_id is None or not chat.startswith("-100"):
+            return None  # only supergroups / channels have message links
+        return f"https://t.me/c/{chat[4:]}/{message_id}"
+
+    def _board_text(self, alarms: list[Alarm], now: datetime) -> str:
+        minutes = self._acks.cfg.board_after // 60
+        lines = [f"📌 <b>เหตุการณ์ค้างเกิน {minutes} นาที ({len(alarms)} รายการ)</b>", SEPARATOR]
+        for alarm in sorted(alarms, key=lambda a: a.since):
+            emoji, label = BOARD_LABELS[alarm.kind]
+            value = ""
+            if alarm.reading is not None:
+                value = (f" {alarm.reading.humidity:.1f} %" if alarm.kind == "hum"
+                         else f" {alarm.reading.temperature:.1f} °C")
+            hours, mins = divmod(int((now - alarm.since).total_seconds() // 60), 60)
+            duration = f"{hours} ชม. {mins} นาที" if hours else f"{mins} นาที"
+            lines.append(f"{emoji} <b>{_esc(alarm.device.name)}</b> — {label}{value}")
+            detail = f"     นาน {duration} (ตั้งแต่ {alarm.since:%H:%M})"
+            if self._acks.cfg.enabled:
+                detail += " · " + (
+                    "รับทราบแล้ว" if self._acks.acks(alarm.episode) else "<b>ยังไม่รับทราบ</b>"
+                )
+            link = self._message_link(
+                self._latest_alert.get(alarm.episode) or self._cache.anchor(alarm.episode)
+            )
+            if link:
+                detail += f' · <a href="{link}">เปิดข้อความ</a>'
+            lines.append(detail)
+        lines.append(SEPARATOR)
+        if self._sheet_url:
+            lines.append(f'📊 <a href="{escape(self._sheet_url, quote=True)}">เปิดชีตบันทึกข้อมูล</a>')
+        lines.append(f"<i>อัปเดต {now:%H:%M}</i>")
+        return "\n".join(lines)[:MAX_MESSAGE_LENGTH]
+
+    def update_board(self, alarms: list[Alarm]) -> None:
+        """Call once per cycle with every running alarm."""
+        if self._acks is None:
+            return
+        self._empty_trash()
+        cfg = self._acks.cfg
+        now = datetime.now()
+        long_running = [
+            a for a in alarms
+            if cfg.board_after and (now - a.since).total_seconds() >= cfg.board_after
+        ]
+        board = self._board.board
+        if not long_running:
+            self._boarded = set()
+            if board and self._remove_message(board["id"]):
+                self._board.board = None
+                self._board.save()
+                print("Summary removed: no long-running alarm left")
+            return
+
+        text = self._board_text(long_running, now)
+        episodes = {a.episode for a in long_running}
+        # Post again for the notification sound, unless every alarm is in its quiet period.
+        repost = board is None or (
+            cfg.board_repeat > 0
+            and time.time() - board["at"] >= cfg.board_repeat
+            and not all(self._acks.suppressed(e) for e in episodes)
+        )
+        options = {"parse_mode": "HTML", "disable_web_page_preview": True}
+        if not repost:
+            if text != board.get("text"):
+                ok, _ = self._main_api("editMessageText", {
+                    "chat_id": self._chat_id, "message_id": board["id"], "text": text, **options,
+                })
+                if ok:
+                    board["text"] = text
+                elif ok is False:            # e.g. someone deleted it: post a new one next cycle
+                    self._board.board = None
+                self._board.save()
+            self._boarded = episodes if self._board.board else set()
+            return
+
+        payload = {"chat_id": self._chat_id, "text": text, **options}
+        if self._thread_id is not None:
+            payload["message_thread_id"] = self._thread_id
+        accepted, message_id = self._post(payload, "summary of long-running alarms")
+        if not accepted or message_id is None:
+            if board is None:
+                self._boarded = set()        # no summary: keep the separate reminders
+            return
+        pinned, _ = self._main_api("pinChatMessage", {
+            "chat_id": self._chat_id, "message_id": message_id, "disable_notification": True,
+        })
+        if not pinned:
+            print("Pin failed: the bot must be an admin with the 'Pin messages' right")
+        if board:
+            self._board.trash.append(board["id"])
+        self._board.board = {"id": message_id, "at": time.time(), "text": text}
+        self._boarded = episodes
+        self._board.save()
+        self._empty_trash()
 
     # ── button handling (background thread) ───────────────────────────────
 

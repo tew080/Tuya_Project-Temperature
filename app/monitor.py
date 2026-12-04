@@ -4,6 +4,7 @@ from __future__ import annotations
 import time
 
 from .ack_store import AckStore
+from .board import active_alarms
 from .alerts import (
     process_device, process_read_failure, process_read_ok, send_connectivity,
 )
@@ -109,6 +110,11 @@ def run(settings: Settings) -> None:
             if ack.action_ack_position:
                 print(f"Action-ACK position (fixed): {ack.action_ack_position}")
         print(f"Step checklist buttons: {'on' if ack.steps else 'off'}")
+        if telegram is not None:
+            print(
+                f"Pinned summary: after {ack.board_after}s, repeat {ack.board_repeat}s"
+                if ack.board_after else "Pinned summary: off"
+            )
         print(f"Configured devices: {len(settings.devices)}")
         timing = settings.timing
         schedule = (
@@ -123,6 +129,7 @@ def run(settings: Settings) -> None:
         offline_reminder = [time.monotonic()]
         read_failed: set[str] = set()  # devices whose last read failed (for the recovery notice)
         consecutive_failures = 0
+        readings = {}  # device id -> latest values (None = offline / unreadable)
 
         for index, device in enumerate(settings.devices, start=1):
             limits = device.thresholds or settings.thresholds
@@ -159,6 +166,7 @@ def run(settings: Settings) -> None:
                         except Exception as error:  # treated like an API failure
                             print(f"Device read error [{device.name}]: {error!r}")
                             snapshot = None
+                        readings[device.id] = snapshot.reading if snapshot else None
                         if snapshot is None:
                             # Unknown state (API error): escalate after several polls.
                             if device.id not in read_failed:
@@ -208,6 +216,13 @@ def run(settings: Settings) -> None:
                     logger.log_event(
                         aack.device, aack.reading, "ACTION_ACKNOWLEDGED", aack.detail
                     )
+                if telegram is not None:  # pinned summary of long-running alarms
+                    try:
+                        telegram.update_board(
+                            active_alarms(settings.devices, states, readings)
+                        )
+                    except Exception as error:
+                        print(f"Summary message error: {type(error).__name__}")
                 send_connectivity(connectivity, logger)
                 logger.flush()
                 notifier.retry_pending()

@@ -59,6 +59,9 @@ class AckConfig:
     # Fixed position labels for the two acknowledgement buttons (independent of who presses)
     ack_position: str = ""            # ACK_POSITION: position recorded for "รับทราบเหตุการณ์"
     action_ack_position: str = ""     # ACTION_ACK_POSITION: position recorded for "รับทราบผลดำเนินการ"
+    # Pinned summary of long-running alarms (Telegram)
+    board_after: int = 15 * 60        # BOARD_AFTER: alarm older than this joins the summary (0 = off)
+    board_repeat: int = 30 * 60       # BOARD_REPEAT: post the summary again, with sound (0 = never)
 
 
 @dataclass(frozen=True)
@@ -390,6 +393,8 @@ def _load_ack() -> AckConfig:
         staff=_load_staff(),
         ack_position=_load_fixed_position("ACK_POSITION"),
         action_ack_position=_load_fixed_position("ACTION_ACK_POSITION"),
+        board_after=_non_negative("BOARD_AFTER", base.board_after),
+        board_repeat=_non_negative("BOARD_REPEAT", base.board_repeat),
     )
 
 
