@@ -83,6 +83,7 @@ class Settings:
     ack: AckConfig = field(default_factory=AckConfig)
     sheet_url: str | None = None        # SHEET_URL: clickable link to the Google Sheet
     sheet_link_all: bool = False        # SHEET_LINK_ALL: link on every message, not only alerts
+    sop_url: str | None = None          # SOP_URL: clickable "open SOP" line under the sheet link
 
 
 def _load_device_thresholds(number: int, base: Thresholds) -> Thresholds | None:
@@ -350,6 +351,13 @@ def _load_sheet_url() -> str | None:
     return url
 
 
+def _load_sop_url() -> str | None:
+    url = _env("SOP_URL")
+    if url is not None and not url.lower().startswith("https://"):
+        raise ValueError("SOP_URL must start with https://")
+    return url
+
+
 def _load_staff() -> dict[str, str]:
     """TELEGRAM_STAFF="123456789=พยาบาลวิชาชีพ;987654321=เภสัชกร" (user id -> position)."""
     raw = _env("TELEGRAM_STAFF")
@@ -441,4 +449,5 @@ def load_settings() -> Settings:
         ack=_load_ack(),
         sheet_url=_load_sheet_url(),
         sheet_link_all=_flag("SHEET_LINK_ALL", Settings.sheet_link_all),
+        sop_url=_load_sop_url(),
     )

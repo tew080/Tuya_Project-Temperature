@@ -15,7 +15,8 @@ Alerts for outages and temperature problems carry an inline keyboard:
 The list of guides, the checklist and the acknowledgement use callback buttons.
 After an acknowledgement the names are listed under the message and, with ACK_PIN=1,
 the episode's first message is pinned until the episode ends.
-The Google Sheet link (SHEET_URL) is a clickable text line inside the message.
+The Google Sheet link (SHEET_URL) is a clickable text line inside the message,
+with the SOP link (SOP_URL) under it.
 Alarms older than BOARD_AFTER are collected in ONE pinned summary message, which is
 edited every cycle and posted again every BOARD_REPEAT. Their separate [ONGOING]
 reminders stop on Telegram. When an alarm ends, its [ONGOING] messages are deleted;
@@ -171,6 +172,10 @@ def _esc(value: object) -> str:
     return escape(str(value), quote=False)
 
 
+def _sop_line(url: str) -> str:
+    return f'📄 <a href="{escape(url, quote=True)}">เปิด SOP</a>'
+
+
 def build_message(
     device: Device,
     title: str,
@@ -179,6 +184,7 @@ def build_message(
     detail: str,
     online: bool = True,
     sheet_url: str | None = None,
+    sop_url: str | None = None,
 ) -> str:
     """HTML text with the same fields and order as the LINE Flex Message.
     Precautions are not part of the body; they are behind the guide buttons."""
@@ -204,6 +210,7 @@ def build_message(
         f"<i>{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}</i>",
         *([f'📊 <a href="{escape(sheet_url, quote=True)}">เปิดชีตบันทึกข้อมูล</a>']
           if sheet_url else []),
+        *([_sop_line(sop_url)] if sop_url else []),
         SEPARATOR,
         "",
         f"<i>{_esc(FOOTER_TEXT)}</i>",
@@ -349,6 +356,7 @@ class TelegramNotifier:
         acks: AckStore | None = None,
         sheet_url: str | None = None,
         sheet_all: bool = False,
+        sop_url: str | None = None,
     ) -> None:
         self._token = token
         self._chat_id = chat_id
@@ -366,6 +374,7 @@ class TelegramNotifier:
         # acknowledgements (shared between the main loop and the listener thread)
         self._acks = acks
         self._sheet_url = sheet_url      # clickable link to the Google Sheet (optional)
+        self._sop_url = sop_url          # clickable link to the SOP (optional)
         self._sheet_all = sheet_all      # True: also on reports / recovery messages
         self._ctx: OrderedDict[int, _MsgCtx] = OrderedDict()   # message_id -> context
         self._ctx_lock = threading.Lock()
@@ -472,7 +481,9 @@ class TelegramNotifier:
         guides_on = guide_needed(episode, phase)
         steps_on = guides_on and self._acks is not None and self._acks.cfg.steps
         link = self._sheet_url if (guides_on or ack_on or self._sheet_all) else None
-        text = build_message(device, title, color, reading, detail, online, link)
+        # SOP link: same messages as the sheet link
+        sop = self._sop_url if (guides_on or ack_on or self._sheet_all) else None
+        text = build_message(device, title, color, reading, detail, online, link, sop)
 
         payload: dict = {
             "chat_id": self._chat_id,
@@ -714,6 +725,8 @@ class TelegramNotifier:
         lines.append(SEPARATOR)
         if self._sheet_url:
             lines.append(f'📊 <a href="{escape(self._sheet_url, quote=True)}">เปิดชีตบันทึกข้อมูล</a>')
+        if self._sop_url:
+            lines.append(_sop_line(self._sop_url))
         lines.append(f"<i>อัปเดต {now:%H:%M}</i>")
         return "\n".join(lines)[:MAX_MESSAGE_LENGTH]
 

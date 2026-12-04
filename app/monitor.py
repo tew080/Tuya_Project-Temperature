@@ -67,6 +67,7 @@ def run(settings: Settings) -> None:
             settings.telegram_token, settings.telegram_chat_id,
             settings.telegram_thread_id, ack_store,
             settings.sheet_url, settings.sheet_link_all,
+            sop_url=settings.sop_url,
         )
         channels.append(telegram)
 
@@ -98,6 +99,8 @@ def run(settings: Settings) -> None:
             print("Heartbeat: enabled")
         if settings.sheet_url:
             print(f"Sheet link: on ({'all messages' if settings.sheet_link_all else 'alerts only'})")
+        if settings.telegram_token and settings.sop_url:
+            print("SOP link: on")
         ack = settings.ack
         if ack.enabled:
             print(
